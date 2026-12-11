@@ -9,6 +9,7 @@ fn main() {
     windows_runtime::configure();
     let version = build_version::detect();
     println!("cargo:rustc-env=ARGUS_VERSION={}", version.full);
+    println!("cargo:rustc-env=ARGUS_BUILD_NUMBER={}", version.build);
     app_resource::configure(&version.full, version.build);
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=ARGUS_BUILD_ASSETS");
@@ -16,8 +17,13 @@ fn main() {
         .map(std::path::PathBuf::from)
         .or_else(|| {
             (std::env::var("PROFILE").as_deref() == Ok("release")).then(|| {
+                // The helpers are next to Cargo's `build` directory. How deep
+                // OUT_DIR lies below it depends on the Cargo version
+                // (`build/<package>-<hash>/out`, `build/<package>/<hash>/out`
+                // since 1.100).
                 out.ancestors()
-                    .nth(3)
+                    .find(|path| path.file_name().is_some_and(|name| name == "build"))
+                    .and_then(std::path::Path::parent)
                     .expect("Cargo profile directory")
                     .to_owned()
             })

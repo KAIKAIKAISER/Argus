@@ -339,3 +339,114 @@ fn switching_to_a_topmost_window_and_hiding_both_end_temporary_elevation() {
         }
     });
 }
+
+#[test]
+#[ignore = "creates windows on an inactive desktop"]
+fn keeping_on_top_outlasts_deactivation_and_ends_when_turned_off() {
+    on_desktop(|_| {
+        let target = window(false);
+        activation::install(target.0);
+        let blocker = window(true);
+        let topmost =
+            || (unsafe { GetWindowLongPtrW(target.0, GWL_EXSTYLE) } as u32) & WS_EX_TOPMOST.0 != 0;
+        let deactivate = || unsafe {
+            SendMessageW(
+                target.0,
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(blocker.0.0 as isize)),
+            );
+        };
+        // Raised over the blocker for an activation, then kept on top: the
+        // end of the activation no longer lowers it, nor does hiding.
+        activation::focus(target.0);
+        assert!(topmost());
+        activation::keep_on_top(target.0, true).unwrap();
+        deactivate();
+        assert!(topmost(), "losing activation ended keeping on top");
+        unsafe {
+            let _ = ShowWindow(target.0, SW_HIDE);
+            let _ = ShowWindow(target.0, SW_SHOWNOACTIVATE);
+        }
+        assert!(topmost(), "hiding ended keeping on top");
+        activation::focus(target.0);
+        deactivate();
+        assert!(topmost());
+        // Turned off: the normal level, and activations raise it for their
+        // own time again.
+        activation::keep_on_top(target.0, false).unwrap();
+        assert!(!topmost());
+        activation::focus(target.0);
+        assert!(topmost());
+        deactivate();
+        assert!(!topmost());
+        // Kept on top from a normal level, as at a start.
+        activation::keep_on_top(target.0, true).unwrap();
+        deactivate();
+        assert!(topmost());
+        drop(blocker);
+    });
+}
+
+#[test]
+#[ignore = "creates windows on an inactive desktop"]
+fn only_an_ordinary_window_above_covers_argus() {
+    on_desktop(|_| {
+        let target = window(false);
+        let other = window(false);
+        let place = |hwnd: HWND, after: HWND, x: i32, flags: SET_WINDOW_POS_FLAGS| unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(after),
+                x,
+                80,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | flags,
+            )
+            .unwrap();
+        };
+        let restyle = |style: WINDOW_EX_STYLE| unsafe {
+            SetWindowLongPtrW(other.0, GWL_EXSTYLE, style.0 as isize);
+            place(other.0, HWND_TOP, 80, SWP_FRAMECHANGED);
+        };
+        assert!(!activation::cloaked(target.0));
+        // A window opened over Argus, over its middle.
+        place(other.0, HWND_TOP, 80, SET_WINDOW_POS_FLAGS(0));
+        assert!(activation::covered(target.0));
+        // Beside it, off its middle.
+        place(other.0, HWND_TOP, 1400, SET_WINDOW_POS_FLAGS(0));
+        assert!(!activation::covered(target.0));
+        // Below it.
+        place(other.0, HWND_BOTTOM, 80, SET_WINDOW_POS_FLAGS(0));
+        assert!(!activation::covered(target.0));
+        // Click-through overlays, tool windows and topmost windows float
+        // over everything and do not count.
+        restyle(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        assert!(!activation::covered(target.0));
+        restyle(WS_EX_TOOLWINDOW);
+        assert!(!activation::covered(target.0));
+        restyle(WINDOW_EX_STYLE(0));
+        place(other.0, HWND_TOPMOST, 80, SET_WINDOW_POS_FLAGS(0));
+        assert!(!activation::covered(target.0));
+        // An ordinary one again, then minimized.
+        unsafe {
+            SetWindowPos(
+                other.0,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+            .unwrap();
+        }
+        place(other.0, HWND_TOP, 80, SET_WINDOW_POS_FLAGS(0));
+        assert!(activation::covered(target.0));
+        unsafe {
+            let _ = ShowWindow(other.0, SW_SHOWMINNOACTIVE);
+        }
+        assert!(!activation::covered(target.0));
+    });
+}

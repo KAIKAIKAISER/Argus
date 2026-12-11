@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag Name (e.g. v0.4.0-taskmgr)'
+        description: 'Release Tag Name (e.g. v0.8.0-taskmgr)'
         required: true
-        default: 'v0.4.0-taskmgr'
+        default: 'v0.8.0-taskmgr'
       release_title:
         description: 'Release Title'
         required: false
-        default: 'Argus v0.4.0 (Windows Task Manager Icon)'
+        default: 'Argus v0.8.0 (Windows Task Manager Icon)'
   push:
     tags:
       - 'v*'
@@ -45,7 +45,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 12.14.0
+          version: 12.26.0
 
       - name: Install Rust Toolchain
         run: |
@@ -71,13 +71,14 @@ jobs:
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Install NSIS
-        run: choco install nsis --version=3.13 -y --no-progress
+        shell: pwsh
+        run: ./scripts/install-nsis.ps1
 
       - name: Build Helpers, App & Installer
         env:
           ARGUS_BUILD_METADATA: ""
         run: |
-          node scripts/build.mjs --installer
+          node scripts/build.mjs --installer --arch x64
 
       - name: Collect Release Assets
         run: |

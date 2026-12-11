@@ -8,12 +8,23 @@
     "copy": "Copy PC specifications as text",
     "copyWhat": "PC specifications",
     "copyPart": "{kind}: {name}",
-    "selectTip": "Click an app or process in the list to see its details here; click it again to deselect it.",
-    "closeTip": "The details pane stays open; hide it with {icon} at the top right of the window.",
+    "selectTip": "Select an app or process to see its details. Select it again to clear the selection.",
+    "closeTip": "Use {icon} in the page toolbar to collapse the pane.",
+    "tips": "Tips",
+    "tipsCollapse": "Collapse tips",
+    "tipsExpand": "Expand tips",
     "cpu": "Processor",
-    "cores": { "one": "{count} core", "other": "{count} cores" },
+    "cores": {
+      "one": "{count} core",
+      "other": "{count} cores"
+    },
     "hybrid": " ({performance} P-cores + {efficiency} E-cores)",
-    "threads": { "one": "{count} thread", "other": "{count} threads" },
+    "hybridLp": " ({performance} P-cores + {efficiency} E-cores + {lowPower} LP E-cores)",
+    "hybridLpOnly": " ({performance} P-cores + {lowPower} LP E-cores)",
+    "threads": {
+      "one": "{count} thread",
+      "other": "{count} threads"
+    },
     "base": "Base {speed}",
     "slots": "{used} of {total} slots used",
     "disk": "Storage",
@@ -21,12 +32,11 @@
     "vram": "{size} dedicated memory",
     "sharedMemory": "Uses shared memory",
     "battery": "Battery",
-    "designed": "Designed for {capacity}",
+    "designed": "Design capacity {capacity}",
     "health": "Health {percent}%"
   },
   "exited": {
-    "title": "Process has exited",
-    "hint": "Select another process in the list to see its details."
+    "title": "Process has exited"
   },
   "group": {
     "count": {
@@ -41,6 +51,7 @@
   "section": {
     "process": "Process",
     "resources": "Resources",
+    "totals": "Totals",
     "location": "File location",
     "commandLine": "Command line",
     "version": "File version"
@@ -73,13 +84,27 @@
   "privateWs": "Private working set",
   "workingSet": "Working set",
   "commit": "Commit size",
+  "peak": " (peak {value})",
+  "contextSwitches": "Context switches",
+  "pageFaults": "Page faults",
+  "eventRate": "{value}/s",
+  "hardFaultRate": " (hard: {value}/s)",
+  "hardFaults": " (hard: {value})",
+  "operationRate": " ({value} ops/s)",
+  "operations": " ({value} ops)",
   "gpuEngine": " ({engine})",
   "gpuDedicated": "Dedicated GPU memory",
   "gpuShared": "Shared GPU memory",
+  "powerTrend": "{level} · trend: {trend}",
   "netNeedsAdmin": "Run Argus as administrator to view",
   "threads": "Threads",
   "handles": "Handles",
-  "noAccess": "Couldn't open this process to read its command line and user name. Run Argus as administrator to view them.",
+  "noAccess": "Command line and user information are unavailable with current permissions. Try running Argus as administrator.",
   "product": "Product",
-  "version": "Version"
+  "version": "Version",
+  "copy": {
+    "action": "Copy details (Ctrl+Shift+C)",
+    "heading": "[{name}]",
+    "field": "{name}: {value}"
+  }
 }

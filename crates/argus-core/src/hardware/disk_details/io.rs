@@ -1,4 +1,5 @@
 use std::mem::{offset_of, size_of};
+use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
@@ -18,46 +19,17 @@ use windows::core::PCWSTR;
 
 use crate::util::{OwnedHandle, wide};
 
-use super::{DiskDetails, DiskIdentity, DiskQuery, DiskQueryState, DiskQueryStatus, nvme};
+use super::{
+    DiskDetails, DiskIdentity, DiskQuery, DiskQueryState, DiskQueryStatus, DiskResult, Failure,
+    nvme,
+};
+
+type Result<T> = DiskResult<T>;
 
 const PROPERTY_LIMIT: usize = 4096;
 const PROTOCOL_OFFSET: usize = offset_of!(STORAGE_PROPERTY_QUERY, AdditionalParameters);
 const PROTOCOL_SIZE: usize = size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>();
 const DESCRIPTOR_SIZE: usize = size_of::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>();
-
-#[derive(Debug)]
-pub(super) struct Failure {
-    pub state: DiskQueryState,
-    pub code: Option<u32>,
-}
-
-impl Failure {
-    pub fn native(error: windows::core::Error) -> Self {
-        let hresult = error.code().0 as u32;
-        let code = if hresult >> 16 == 0x8007 {
-            hresult & 0xffff
-        } else {
-            hresult
-        };
-        Self {
-            state: match code {
-                1 | 50 => DiskQueryState::Unsupported,
-                5 | 1314 => DiskQueryState::AccessDenied,
-                _ => DiskQueryState::Unavailable,
-            },
-            code: Some(code),
-        }
-    }
-
-    pub fn invalid() -> Self {
-        Self {
-            state: DiskQueryState::InvalidData,
-            code: None,
-        }
-    }
-}
-
-pub(super) type Result<T> = std::result::Result<T, Failure>;
 
 pub(super) fn query(index: u32) -> DiskDetails {
     let mut result = DiskDetails::empty(index);
@@ -79,7 +51,7 @@ pub(super) fn query(index: u32) -> DiskDetails {
     let Some(handle) = record(&mut result, DiskQuery::Open, opened) else {
         return result;
     };
-    result.volumes = super::super::disk::volume_map()
+    result.volumes = super::super::disk::volume_map_bounded(Duration::from_millis(500))
         .remove(&index)
         .unwrap_or_default();
     result.volumes.sort();
@@ -113,7 +85,8 @@ pub(super) fn query(index: u32) -> DiskDetails {
     result.trim_enabled = record(&mut result, DiskQuery::Trim, trim);
     let bus = result.identity.as_ref().map_or("", |i| i.bus.as_str());
     let native_nvme = bus == "nvme";
-    if probe_nvme(bus, result.solid_state) {
+    let controller = super::pcie::controller(index);
+    if probe_nvme(bus, result.solid_state, controller.as_deref()) {
         let identity = nvme_query(native_nvme, |scope| {
             protocol(handle.0, scope, NVMeDataTypeIdentify.0 as u32, 1, 4096)
                 .and_then(|data| nvme::identify(&data).ok_or_else(Failure::invalid))
@@ -226,10 +199,24 @@ pub(super) fn control(handle: HANDLE, code: u32, input: &[u8], capacity: usize) 
     Ok(output)
 }
 
-fn probe_nvme(bus: &str, solid_state: Option<bool>) -> bool {
-    bus == "nvme"
-        || solid_state != Some(false) && matches!(bus, "raid" | "scsi" | "usb")
-        || bus == "other" && solid_state == Some(true)
+/// NVMe protocol queries are answered by the adapter's miniport driver, like
+/// the periodic temperature query (see `disk::temperature_query_allowed`).
+/// A vendor miniport serves the system disk too. Intel RST releases have left
+/// such a request pending, which stalls the disk for all of Windows, and
+/// Intel RST VMD 20.x writes past the buffer Storport hands it for the
+/// device-scope query, which corrupts the kernel pool (bug check 0x139). The
+/// bus type does not tell: RST VMD presents its NVMe drives as NVMe. So only
+/// Microsoft's NVMe miniport is asked, and Microsoft's USB storage drivers
+/// for a bridge that may hold an NVMe drive; a disk behind any other driver,
+/// or one PnP does not name, keeps to the queries the class driver answers.
+fn probe_nvme(bus: &str, solid_state: Option<bool>, controller: Option<&str>) -> bool {
+    use super::super::disk::controller::{answers_nvme, bridges_usb};
+    if bus == "nvme" {
+        return answers_nvme(controller);
+    }
+    bridges_usb(controller)
+        && (solid_state != Some(false) && matches!(bus, "scsi" | "usb")
+            || bus == "other" && solid_state == Some(true))
 }
 
 /// Try the existing controller query first. Some drivers only implement device
@@ -434,11 +421,33 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.state, DiskQueryState::InvalidData);
-        assert!(probe_nvme("raid", Some(true)));
-        assert!(probe_nvme("scsi", None));
-        assert!(!probe_nvme("scsi", Some(false)));
-        assert!(!probe_nvme("ata", None));
-        assert!(!probe_nvme("virtual", Some(true)));
+    }
+
+    #[test]
+    fn nvme_requests_reach_only_microsofts_own_drivers() {
+        let nvme = Some("stornvme");
+        let usb = Some("UASPStor");
+        assert!(probe_nvme("nvme", None, nvme));
+        assert!(probe_nvme("usb", Some(true), usb));
+        assert!(probe_nvme("scsi", None, Some("USBSTOR")));
+        assert!(probe_nvme("other", Some(true), usb));
+        assert!(!probe_nvme("scsi", Some(false), usb));
+        assert!(!probe_nvme("other", None, usb));
+        assert!(!probe_nvme("ata", None, Some("atapi")));
+        assert!(!probe_nvme("virtual", Some(true), usb));
+        // Intel RST VMD passes its NVMe drives through with the NVMe bus type:
+        // the driver decides, never the bus.
+        assert!(!probe_nvme("nvme", Some(true), Some("iaStorVD")));
+        assert!(!probe_nvme("nvme", Some(true), Some("secnvme")));
+        assert!(!probe_nvme("nvme", Some(true), None));
+        // A vendor miniport must never receive an NVMe request from here,
+        // whatever bus its disks report.
+        for bus in ["raid", "scsi", "sata", "sas", "usb", "other"] {
+            assert!(!probe_nvme(bus, Some(true), Some("iaStorAC")), "{bus}");
+            assert!(!probe_nvme(bus, Some(true), None), "{bus}");
+        }
+        assert!(!probe_nvme("raid", Some(true), nvme));
+        assert!(!probe_nvme("scsi", Some(true), nvme));
     }
 
     fn response() -> Vec<u8> {

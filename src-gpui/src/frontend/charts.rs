@@ -1,8 +1,15 @@
 //! Time-series adapter for GPUI's native plot primitives. Unknown samples remain gaps.
 use super::*;
+mod geometry;
+mod hatch;
 mod raster;
 mod rate;
-pub(in crate::frontend) use raster::paint_fade;
+mod sprites;
+mod worker;
+pub(in crate::frontend) use hatch::{Hatch, HatchLabel, label_image};
+pub(in crate::frontend) use raster::{
+    memory_snapshot, release_all as release_textures, sparkline_image,
+};
 pub(in crate::frontend) use rate::{
     RateScale, ceiling as rate_ceiling, label as rate_ceiling_label,
 };
@@ -15,6 +22,8 @@ use gpui_kit::component::plot::{
     tooltip::{Tooltip, TooltipState},
 };
 use gpui_kit::gpui::Axis;
+
+use super::units::{ByteUnit, ByteUnitExt, GIGA};
 #[derive(Clone, Copy)]
 pub(super) enum ChartHeight {
     Fixed(Pixels),
@@ -36,11 +45,17 @@ pub struct Series {
     pub dashed: bool,
     /// Area fill opacity at the chart's top, fading to nothing at its bottom.
     pub fill: f32,
-    geometry: Arc<Vec<Vec<(f64, f64)>>>,
+    /// A layer over the chart's other series that comes and goes (`Line::layer`).
+    layer: bool,
+    geometry: Runs,
+    /// A band's lower edge, run for run with `geometry` (its upper edge).
+    band: Option<Runs>,
     geometry_key: u64,
     /// Identifies the data shown (series key and transform); 0 when unnamed.
     source: u64,
 }
+/// A series' known samples, split into runs at its unknown ones.
+type Runs = Arc<Vec<Vec<(f64, f64)>>>;
 /// Default area opacity under a solid line.
 pub(in crate::frontend) const FILL: f32 = 0.3;
 /// Opacity of a compact chart's secondary series: a solid line, as dashes
@@ -58,6 +73,7 @@ pub(in crate::frontend) struct Line {
     /// Multiplier applied to every sample, after taking the magnitude when `absolute`.
     pub factor: f64,
     pub absolute: bool,
+    pub layer: bool,
 }
 impl Line {
     pub(in crate::frontend) fn new(key: impl Into<String>, color: Hsla) -> Self {
@@ -69,6 +85,7 @@ impl Line {
             label: None,
             factor: 1.,
             absolute: false,
+            layer: false,
         }
     }
     /// Charts the magnitude of each sample times `factor` (a signed milliwatt rate as watts).
@@ -89,6 +106,15 @@ impl Line {
     }
     pub(in crate::frontend) fn label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+    /// A layer over the chart's other series that the user shows or hides
+    /// (kernel time under a usage curve). It is not part of what identifies
+    /// the chart's data: while the texture with or without it is drawn, the
+    /// one on screen stays, so the layer fades in and out over a curve that
+    /// never leaves.
+    pub(in crate::frontend) fn layer(mut self) -> Self {
+        self.layer = true;
         self
     }
 }
@@ -121,6 +147,8 @@ pub(in crate::frontend) struct Look {
     pub min_height: Option<Pixels>,
     /// Legend entries under the chart: label and whether its swatch is dashed.
     pub legend: Vec<(String, bool)>,
+    /// A legend entry drawn part way in or out, by index, with its opacity.
+    pub legend_fade: Option<(usize, f32)>,
     /// What the chart layer draws over the curve.
     pub overlay: Option<Rc<Overlay>>,
 }
@@ -131,9 +159,8 @@ pub(in crate::frontend) struct Look {
 pub(in crate::frontend) struct Overlay {
     /// Where the plot's edges sit inside the box.
     pub inset: Edges<Pixels>,
-    /// How far across the box the overlay hides the curve: the curve is
-    /// clipped there, so that Windows composes only what shows of it.
-    pub covers: f32,
+    /// Fractions of the plot where ink starts to appear and reaches full opacity.
+    pub curve_fade: (f32, f32),
     pub build: Box<dyn Fn() -> AnyElement>,
 }
 impl Look {
@@ -162,6 +189,11 @@ impl Look {
         self.legend = entries;
         self
     }
+    /// Draws legend entry `index` at `opacity`, as the layer it names fades.
+    pub(in crate::frontend) fn legend_fade(mut self, index: usize, opacity: f32) -> Self {
+        self.legend_fade = Some((index, opacity));
+        self
+    }
 }
 impl Series {
     pub(in crate::frontend) fn dashed(mut self, dashed: bool) -> Self {
@@ -170,6 +202,10 @@ impl Series {
     }
     pub(in crate::frontend) fn fill(mut self, fill: f32) -> Self {
         self.fill = fill;
+        self
+    }
+    pub(in crate::frontend) fn layer(mut self, layer: bool) -> Self {
+        self.layer = layer;
         self
     }
     pub(in crate::frontend) fn new(
@@ -187,10 +223,38 @@ impl Series {
             format,
             dashed: false,
             fill: FILL,
+            layer: false,
             geometry,
+            band: None,
             geometry_key,
             source: 0,
         }
+    }
+    /// A band from the lower to the upper value at each time, filled evenly at
+    /// its `fill` opacity and drawn without a line (the history page's range
+    /// from lowest to highest). A time where either is unknown breaks it.
+    pub(in crate::frontend) fn band(
+        name: String,
+        points: Vec<(f64, Option<(f64, f64)>)>,
+        color: Hsla,
+        format: MetricFormat,
+    ) -> Self {
+        let known =
+            |v: Option<(f64, f64)>| v.filter(|(low, high)| low.is_finite() && high.is_finite());
+        let upper = points
+            .iter()
+            .map(|(at, v)| (*at, known(*v).map(|v| v.1)))
+            .collect::<Vec<_>>();
+        let lower = points
+            .iter()
+            .map(|(at, v)| (*at, known(*v).map(|v| v.0)))
+            .collect::<Vec<_>>();
+        let mut series = Self::new(name, upper, color, format);
+        let lower = Arc::new(segments(&lower));
+        series.geometry_key = hash_of((series.geometry_key, raster::geometry_key(&lower)));
+        series.band = Some(lower);
+        series.fill = 0.13;
+        series
     }
     /// Names the data shown: a texture drawn for other data is never shown for it.
     pub(in crate::frontend) fn source(mut self, source: u64) -> Self {
@@ -225,7 +289,10 @@ impl MetricFormat {
             Self::Percent => format!("{}%", theme::cpu(value)),
             Self::RoundPercent => format!("{}%", value.round()),
             Self::Memory => theme::memory(value),
-            Self::Gigabytes => format!("{:.1} GB", value / GIB),
+            Self::Gigabytes => {
+                let units = ByteUnit::current();
+                format!("{} {}", units.gigabytes(value), units.symbol(GIGA))
+            }
             Self::Rate => theme::bytes(value, true),
             Self::ByteRate => byte_rate(value),
             Self::Count => theme::count(value),
@@ -237,18 +304,15 @@ impl MetricFormat {
             ),
             Self::Watts => format!("{} W", watts(value)),
             Self::Celsius => format!("{} °C", value.round()),
-            Self::Unit(unit, digits) => format!("{value:.digits$} {unit}"),
+            Self::Unit(unit, digits) => crate::regional::number!("{value:.digits$} {unit}"),
         }
     }
 }
-pub(in crate::frontend) const KIB: f64 = 1024.;
-pub(in crate::frontend) const MIB: f64 = KIB * 1024.;
-pub(in crate::frontend) const GIB: f64 = MIB * 1024.;
 /// Watts with sensible precision: 7.4, 78, and the sub-watt readings of an
 /// idle integrated GPU kept: 0.012.
 pub(in crate::frontend) fn watts(value: f64) -> String {
     if value > 0. && value < 1. {
-        format!("{value:.3}")
+        crate::regional::number!("{value:.3}")
     } else {
         watts_tenths(value)
     }
@@ -256,22 +320,14 @@ pub(in crate::frontend) fn watts(value: f64) -> String {
 /// Watts to a tenth below 10 W, as the history page shows them: 7.4, 78.
 pub(in crate::frontend) fn watts_tenths(value: f64) -> String {
     if value < 10. {
-        format!("{value:.1}")
+        crate::regional::number!("{value:.1}")
     } else {
         format!("{}", value.round())
     }
 }
 /// A byte rate with its unit always shown: "0 KB/s", "312 KB/s", "1.2 MB/s".
 pub(in crate::frontend) fn byte_rate(bytes: f64) -> String {
-    if bytes < 1. {
-        "0 KB/s".into()
-    } else if bytes < MIB {
-        format!("{} KB/s", (bytes / KIB).round().max(1.))
-    } else if bytes < GIB {
-        format!("{:.1} MB/s", bytes / MIB)
-    } else {
-        format!("{:.2} GB/s", bytes / GIB)
-    }
+    ByteUnit::current().rate_shown(bytes)
 }
 /// A rate in bits per second, the unit links and broadband plans are sold in.
 pub(in crate::frontend) fn bit_rate(bytes: f64) -> String {
@@ -279,11 +335,11 @@ pub(in crate::frontend) fn bit_rate(bytes: f64) -> String {
     if bits < 1. {
         "0 Kbps".into()
     } else if bits < 1e6 {
-        format!("{:.*} Kbps", if bits < 1e4 { 1 } else { 0 }, bits / 1e3)
+        crate::regional::number!("{:.*} Kbps", if bits < 1e4 { 1 } else { 0 }, bits / 1e3)
     } else if bits < 1e9 {
-        format!("{:.*} Mbps", if bits < 1e7 { 2 } else { 1 }, bits / 1e6)
+        crate::regional::number!("{:.*} Mbps", if bits < 1e7 { 2 } else { 1 }, bits / 1e6)
     } else {
-        format!("{:.2} Gbps", bits / 1e9)
+        crate::regional::number!("{:.2} Gbps", bits / 1e9)
     }
 }
 /// A network rate in the chosen unit.
@@ -316,9 +372,9 @@ pub(in crate::frontend) fn span_label(interval: u64) -> String {
         * interval as f64
         / 1000.;
     if seconds >= 120. {
-        tr!("performance.span.minutes", count = seconds / 60.)
+        theme::quantity("performance.span.minutes", seconds / 60.)
     } else {
-        tr!("performance.span.seconds", count = seconds)
+        theme::quantity("performance.span.seconds", seconds)
     }
 }
 /// Seconds as the hover readout shows them: tenths below ten.
@@ -326,9 +382,9 @@ fn ago(seconds: f64) -> String {
     if seconds < 10. {
         let tenths = (seconds * 10.).round() / 10.;
         if tenths.fract() == 0. {
-            format!("{tenths:.0}")
+            crate::regional::number!("{tenths:.0}")
         } else {
-            format!("{tenths:.1}")
+            crate::regional::number!("{tenths:.1}")
         }
     } else {
         format!("{}", seconds.round())
@@ -346,11 +402,22 @@ pub struct TimePlot {
     /// Grid lines in the first series' color.
     pub grid: bool,
     pub fill: bool,
+    pub(in crate::frontend) curve_fade: Option<(f32, f32)>,
     pub(in crate::frontend) background_separate: bool,
+    /// The visible charts in the layer together cover a large device area.
+    pub(in crate::frontend) large_chart_layer: bool,
+    /// Many charts are active simultaneously (e.g. 32–256 logical CPU cores),
+    /// so rasterize at native device scale instead of 2× supersampling.
+    pub(in crate::frontend) dense_grid: bool,
     /// Smooth monotone curves; history charts join their points with straight lines.
     pub smooth: bool,
-    /// Vertical grid lines at these times instead of even columns (history's clock ticks).
-    pub ticks: Option<Arc<Vec<f64>>>,
+    /// Vertical lines at these times, in this colour, drawn into the curve's
+    /// texture under the series: they move with a curve that glides by
+    /// moving its texture (history's clock ticks).
+    pub ticks: Option<(Arc<Vec<f64>>, Hsla)>,
+    /// Stretches hatched and named in the texture over the ticks and under
+    /// the series, for the same reason (history's gaps).
+    pub(in crate::frontend) hatch: Option<Arc<Hatch>>,
     pub geometry_start: f64,
     pub measured_width: Rc<Cell<f32>>,
     pub live_clock: Option<Rc<RefCell<motion::Clock>>>,
@@ -363,6 +430,18 @@ pub struct TimePlot {
     pub readout: Rc<Cell<ReadoutClock>>,
     /// Captions drawn inside the frame, over the curve (set by the chart layer).
     pub(in crate::frontend) captions: Option<Rc<FrameCaptions>>,
+    /// A texture that lands draws only the cached view the plot is drawn in
+    /// (the history page's chart card), not the views around it: drawing
+    /// the whole page for it held the page's entrance still.
+    pub(in crate::frontend) redraw_alone: bool,
+    /// How long a window the texture is drawn for, from `geometry_start`,
+    /// when it is not the one shown: a curve drawn once for a window and
+    /// moved and scaled as the window shown eases to or from it (the history
+    /// page's range switch). None draws the window shown.
+    pub(in crate::frontend) raster_span: Option<f64>,
+    /// How far each bend of a straight line is rounded, in pixels: the
+    /// history page's steps; none elsewhere.
+    pub(in crate::frontend) corner: f32,
 }
 /// How often a hover readout's text follows a curve gliding under a resting
 /// pointer, as the interface's text timer: its dots ride the curve on every
@@ -403,8 +482,9 @@ impl FrameCaptions {
         [(&self.top, true), (&self.bottom, false)]
             .into_iter()
             .map(|((left, right), top)| {
-                // As the captions above and below a frame, at 11 instead of 12.
-                let mut row = div()
+                // As the captions above and below a frame, at 11 instead of 12,
+                // and as they, left to right over the time axis.
+                let row = div()
                     .w(width)
                     .flex()
                     .justify_between()
@@ -415,8 +495,8 @@ impl FrameCaptions {
                     .line_height(relative(1.4))
                     .text_color(self.color)
                     .child(div().min_w_0().truncate().child(left.clone()))
-                    .child(div().flex_shrink_0().child(right.clone()))
-                    .into_any_element();
+                    .child(div().flex_shrink_0().child(right.clone()));
+                let mut row = physical(row).into_any_element();
                 let height = row
                     .layout_as_root(
                         size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
@@ -442,7 +522,16 @@ pub(in crate::frontend) fn hash_of(value: impl std::hash::Hash) -> u64 {
     hasher.finish()
 }
 fn content(series: &[Series]) -> u64 {
-    hash_of(series.iter().map(|s| s.source).collect::<Vec<_>>())
+    // A layer shown or hidden leaves the chart the same chart.
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut count = 0usize;
+    for s in series.iter().filter(|s| !s.layer) {
+        s.source.hash(&mut hasher);
+        count += 1;
+    }
+    count.hash(&mut hasher);
+    hasher.finish()
 }
 /// How long a chart takes to ease to a new top.
 const RESCALE: Duration = Duration::from_millis(420);
@@ -478,6 +567,21 @@ impl TimePlot {
         Some((max / shown) as f32)
             .filter(|k| k.is_finite() && *k > 0.)
             .unwrap_or(1.)
+    }
+    /// Moves the curve this plot last painted, laid out at `bounds`, to the
+    /// window ending at `end`, without drawing anything again: in a frame
+    /// callback, while nothing else draws. False when it must be drawn
+    /// instead (the window drew since, the texture is not painted yet, or it
+    /// would leave its clip).
+    pub(in crate::frontend) fn glide(
+        &self,
+        bounds: Bounds<Pixels>,
+        end: f64,
+        window: &mut Window,
+    ) -> bool {
+        self.image_surface
+            .borrow()
+            .translate(self, bounds, end, window)
     }
 }
 pub(super) struct ChartEntry {
@@ -516,6 +620,23 @@ pub(super) struct DeviceSlide {
     pub(super) viewport: Rc<Cell<Bounds<Pixels>>>,
 }
 pub(super) type Placements = Rc<RefCell<HashMap<String, Placement>>>;
+
+const DEVICE_PREVIEW: &str = "device-preview-";
+
+/// The chart of device `id`'s row in the performance page's device list.
+pub(in crate::frontend) fn device_preview(id: &str) -> String {
+    format!("{DEVICE_PREVIEW}{id}")
+}
+
+/// Keeps of `charts` (by chart id) all but the previews of devices missing
+/// from `present`.
+fn retain_present_previews<V>(charts: &mut HashMap<String, V>, present: &HashSet<&str>) {
+    charts.retain(|chart, _| {
+        chart
+            .strip_prefix(DEVICE_PREVIEW)
+            .is_none_or(|device| present.contains(device))
+    });
+}
 
 /// A live transform the page draws a chart inside (`shift::live`), and the
 /// point it is anchored at: in window coordinates, written when the page
@@ -583,6 +704,8 @@ pub(super) struct ChartLayer {
     motions: Rc<super::shift::LiveMotions>,
     last_end: f64,
     pixel_ends: HashMap<String, f64>,
+    pixel_timer: Option<(Instant, Task<()>)>,
+    last_balanced_at: Option<Instant>,
     pub(super) fast_frames: u64,
     pub(super) frozen_groups: HashSet<String>,
 }
@@ -625,17 +748,56 @@ impl ChartLayer {
             shift,
             last_end: f64::NAN,
             pixel_ends: HashMap::new(),
+            pixel_timer: None,
+            last_balanced_at: None,
             fast_frames: 0,
             frozen_groups: HashSet::new(),
         }
     }
+
+    /// Time until the earliest active non-frozen chart reaches its next pixel
+    /// step in `Mode::Pixel`, or `Duration::ZERO` when a step is already due.
+    fn next_pixel_delay(&self, clock: &motion::Clock, now_instant: Instant) -> Option<Duration> {
+        let now = clock.end(now_instant);
+        let ceiling = clock.end(now_instant + Duration::from_secs(3600));
+        let placements = self.placements.borrow();
+        let mut min_ms = f64::INFINITY;
+        for key in self.active.borrow().iter() {
+            if self.frozen_groups.contains(chart_group(key)) {
+                continue;
+            }
+            let Some(placement) = placements.get(key) else {
+                continue;
+            };
+            let plot = placement.plot.borrow();
+            let current = plot_end(&plot, clock, now);
+            if self.pixel_ends.get(key.as_str()) != Some(&current) {
+                return Some(Duration::ZERO);
+            }
+            let step = (plot.end - plot.start) / f64::from(plot.measured_width.get().max(1.));
+            if !step.is_finite() || step <= 0. {
+                return Some(Duration::ZERO);
+            }
+            let next = current + step;
+            if next <= ceiling {
+                min_ms = min_ms.min((next - now).max(0.));
+            } else if now < ceiling {
+                min_ms = min_ms.min((ceiling - now).max(0.));
+            }
+        }
+        min_ms
+            .is_finite()
+            .then(|| Duration::from_secs_f64(min_ms / 1000.))
+    }
+
     pub(super) fn advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let clock = self.clock.borrow();
         let now = clock.end(Instant::now());
         let changed = if clock.mode == motion::Mode::Pixel {
             let placements = self.placements.borrow();
+            let active = self.active.borrow();
             let mut changed = false;
-            for key in self.active.borrow().iter() {
+            for key in active.iter() {
                 if self.frozen_groups.contains(chart_group(key)) {
                     continue;
                 }
@@ -644,7 +806,18 @@ impl ChartLayer {
                 };
                 let plot = placement.plot.borrow();
                 let end = plot_end(&plot, &clock, now);
-                changed |= self.pixel_ends.insert(key.clone(), end) != Some(end);
+                if let Some(prev) = self.pixel_ends.get_mut(key.as_str()) {
+                    if *prev != end {
+                        *prev = end;
+                        changed = true;
+                    }
+                } else {
+                    self.pixel_ends.insert(key.clone(), end);
+                    changed = true;
+                }
+            }
+            if self.pixel_ends.len() > 64 {
+                self.pixel_ends.retain(|k, _| active.contains(k));
             }
             changed
         } else {
@@ -689,6 +862,73 @@ impl ChartLayer {
                 cx.notify();
             }
         }
+    }
+}
+/// Paints text over a curve with grayscale antialiasing. Windows moves the
+/// curves in compositor layers and keeps what stays put over them in a layer
+/// of its own, with one alpha per pixel: that cannot hold the coverage per
+/// colour channel of a subpixel glyph, which a window with an opaque
+/// background draws otherwise, and one such glyph over the curves keeps all
+/// of them out of the compositor. A glyph takes its mode when it is painted.
+fn layered_text<R>(cx: &mut App, paint: impl FnOnce(&mut App) -> R) -> R {
+    let mode = cx.text_rendering_mode();
+    cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+    let result = paint(cx);
+    cx.set_text_rendering_mode(mode);
+    result
+}
+/// `child` painted with [`layered_text`]: for text over the curves that the
+/// chart layer does not paint itself. The hover readout is a deferred draw,
+/// and its translucent box lets the curves through.
+fn layered(child: impl IntoElement) -> Layered {
+    Layered(child.into_any_element())
+}
+struct Layered(AnyElement);
+impl Element for Layered {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.0.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        layered_text(cx, |cx| self.0.paint(window, cx));
     }
 }
 fn chart_group(id: &str) -> &'static str {
@@ -755,7 +995,21 @@ impl Render for ChartLayer {
                     let clock = clock.borrow();
                     let now = clock.end(Instant::now());
                     let mut elements = Vec::new();
-                    for key in active.borrow().iter() {
+                    let active = active.borrow();
+                    let dense_grid = active.len() >= 32;
+                    let large_chart_layer = cfg!(target_os = "windows") && {
+                        let area: f32 = active
+                            .iter()
+                            .filter_map(|key| placements.get(key))
+                            .map(|p| {
+                                let visible = p.bounds.intersect(&p.mask).intersect(&bounds);
+                                f32::from(visible.size.width).max(0.)
+                                    * f32::from(visible.size.height).max(0.)
+                            })
+                            .sum();
+                        area * window.scale_factor().powi(2) >= geometry::LARGE_PLOT_PIXELS
+                    };
+                    for key in active.iter() {
                         let Some(placement) = placements.get(key) else {
                             continue;
                         };
@@ -783,7 +1037,7 @@ impl Render for ChartLayer {
                             let left = plot_bounds.left() - overlay.inset.left;
                             let width =
                                 plot_bounds.size.width + overlay.inset.left + overlay.inset.right;
-                            let hidden = (left + width * overlay.covers).min(clip.right());
+                            let hidden = (left + width * overlay.curve_fade.0).min(clip.right());
                             if hidden > clip.left() {
                                 clip = Bounds::from_corners(
                                     point(hidden, clip.top()),
@@ -799,10 +1053,16 @@ impl Render for ChartLayer {
                         let translation = plot_bounds.origin - placement.bounds.origin;
                         let mut plot = placement.plot.borrow().clone();
                         plot.captions = placement.captions.clone();
+                        plot.curve_fade =
+                            placement.overlay.as_ref().map(|overlay| overlay.curve_fade);
                         let span = plot.end - plot.start;
                         plot.end = plot_end(&plot, &clock, now);
                         plot.start = plot.end - span;
                         plot.background_separate = true;
+                        // The overview strip is shallow even on a 4K desktop. Apply the
+                        // grid's per-tile density threshold to its individual cards.
+                        plot.large_chart_layer = large_chart_layer || placement.overlay.is_some();
+                        plot.dense_grid = dense_grid;
                         let background = plot.clone();
                         let mut element = div()
                             .size_full()
@@ -869,12 +1129,29 @@ impl Render for ChartLayer {
                         });
                     }
                     let mut overlays = Vec::new();
-                    window.paint_layer(bounds, |window| {
+                    // Only overlapping ink participates in GPUI's draw orders.
+                    // A scrolling pane beside the charts must not change their
+                    // shared order as rows enter or leave its viewport. A live
+                    // transform can move a replayed plot beyond its layout clip.
+                    let curve_bounds = elements
+                        .iter()
+                        .map(|drawn| {
+                            if drawn.lives.is_empty() {
+                                drawn.clip
+                            } else {
+                                bounds
+                            }
+                        })
+                        .reduce(|area, clip| area.union(&clip));
+                    let Some(curve_bounds) = curve_bounds else {
+                        return;
+                    };
+                    window.paint_reserved_layer(curve_bounds, |window| {
                         for mut drawn in elements {
                             with_lives(&drawn.lives, drawn.translation, window, |window| {
                                 window.with_content_mask(
                                     Some(ContentMask { bounds: drawn.clip }),
-                                    |window| drawn.element.paint(window, cx),
+                                    |window| layered_text(cx, |cx| drawn.element.paint(window, cx)),
                                 )
                             });
                             if let Some(overlay) = drawn.overlay {
@@ -892,7 +1169,7 @@ impl Render for ChartLayer {
                                 Some(ContentMask {
                                     bounds: overlay.clip,
                                 }),
-                                |window| overlay.element.paint(window, cx),
+                                |window| layered_text(cx, |cx| overlay.element.paint(window, cx)),
                             )
                         });
                     }
@@ -916,6 +1193,7 @@ struct ChartRevision {
     grid: bool,
     format: Option<MetricFormat>,
     network_bits: bool,
+    byte_unit: ByteUnit,
 }
 /// Grid lines and frames in the chart's own color.
 const GRID_OPACITY: f32 = 0.13;
@@ -960,38 +1238,6 @@ impl TimePlot {
                 .first()
                 .map(|s| s.color)
                 .unwrap_or(cx.theme().border);
-            if let Some(ticks) = &self.ticks {
-                // Quarters across, the clock ticks down.
-                let line = color.opacity(GRID_OPACITY * alpha);
-                for fraction in [0.25, 0.5, 0.75] {
-                    window.paint_rule(
-                        Axis::Horizontal,
-                        Bounds::new(
-                            point(
-                                bounds.left(),
-                                bounds.top() + px((height * fraction).round()),
-                            ),
-                            size(bounds.size.width, px(1.)),
-                        ),
-                        line,
-                    );
-                }
-                let span = (self.end - self.start).max(1.);
-                for tick in ticks.iter() {
-                    let x = ((tick - self.start) / span) as f32 * width;
-                    if (0. ..=width).contains(&x) {
-                        window.paint_rule(
-                            Axis::Vertical,
-                            Bounds::new(
-                                point(bounds.left() + px(x.round()), bounds.top()),
-                                size(px(1.), bounds.size.height),
-                            ),
-                            line,
-                        );
-                    }
-                }
-                return;
-            }
             for (count, vertical) in [
                 (
                     theme::design()["layout"]["chartGridRows"].as_u64().unwrap(),
@@ -1170,7 +1416,7 @@ impl Plot for TimePlot {
             } else {
                 tr!("performance.chart.ago", seconds = age)
             }));
-        // The dots sit exactly on the curve as this frame draws it: at the
+        // The dots follow the curve as this frame draws it: at the
         // height the texture places it (`ImageSurface::curve_y`, read in
         // paint, after the plot placed its texture), at fractional pixels.
         let plot = self.clone();
@@ -1227,8 +1473,8 @@ impl Plot for TimePlot {
                     .bg(ink.opacity(0.3)),
             )
             .child(dots)
-            .child(tip);
-        Some(overlay.into_any_element())
+            .child(layered(tip));
+        Some(physical(overlay).into_any_element())
     }
 }
 impl TimePlot {
@@ -1306,8 +1552,57 @@ pub(in crate::frontend) fn swatch(color: Hsla, dashed: bool, width: Pixels) -> A
         .into_any_element()
 }
 impl Desktop {
+    /// Drops the device-list charts of devices the machine no longer has
+    /// (`present`, listed or hidden): each removed drive, adapter or battery
+    /// otherwise kept its chart state and placement for the rest of the
+    /// session. A device that comes back builds its chart afresh.
+    pub(in crate::frontend) fn forget_gone_previews<'a>(
+        &self,
+        present: impl IntoIterator<Item = &'a str>,
+    ) {
+        let present = present.into_iter().collect::<HashSet<_>>();
+        let mut entries = self.charts.entries.borrow_mut();
+        retain_present_previews(&mut entries, &present);
+        let previews = entries
+            .keys()
+            .filter(|id| id.starts_with(DEVICE_PREVIEW))
+            .count();
+        self.charts.preview_count.set(previews);
+        drop(entries);
+        retain_present_previews(&mut self.charts.placements.borrow_mut(), &present);
+    }
+
+    /// Reclaims inactive non-preview chart entries/placements after leaving a
+    /// large chart grid (such as 64–256 logical CPU cores).
+    pub(in crate::frontend) fn prune_inactive_charts(&self) {
+        let entries_len = self.charts.entries.borrow().len();
+        let active = self.charts.active.borrow();
+        let previews = self.charts.preview_count.get();
+        if entries_len
+            <= active
+                .len()
+                .saturating_add(previews)
+                .saturating_add(16)
+                .max(64)
+        {
+            return;
+        }
+        let keep = |id: &String| id.starts_with(DEVICE_PREVIEW) || active.contains(id);
+        self.charts.entries.borrow_mut().retain(|id, _| keep(id));
+        self.charts.placements.borrow_mut().retain(|id, _| keep(id));
+    }
+
+    /// How many series chart `id` draws, layers included (test control `inspectLayout`).
+    pub(in crate::frontend) fn chart_series(&self, id: &str) -> Option<usize> {
+        self.charts
+            .entries
+            .borrow()
+            .get(id)
+            .map(|entry| entry.plot.borrow().series.len())
+    }
     pub(in crate::frontend) fn chart_bounds(&self, id: &str) -> Option<Bounds<Pixels>> {
-        self.chart_placements
+        self.charts
+            .placements
             .borrow()
             .get(id)
             .map(|placement| placement.bounds)
@@ -1320,10 +1615,10 @@ impl Desktop {
     ) -> AnyElement {
         let plot = plot_rc.borrow();
         let id = plot.id.to_string();
-        let placements = self.chart_placements.clone();
+        let placements = self.charts.placements.clone();
         let placed_plot = plot_rc.clone();
-        let slide = self.chart_slide.clone();
-        let lives = self.chart_lives.borrow().clone();
+        let slide = self.charts.slide.clone();
+        let lives = self.charts.lives.borrow().clone();
         let overlay = look.overlay.clone();
         // The name and top above the frame, the span and zero below it; in a
         // short performance card, inside the frame (drawn by the chart layer).
@@ -1340,12 +1635,12 @@ impl Desktop {
             )
         });
         let (outside, inside) = match captions {
-            Some((top, bottom)) if self.chart_captions_inside.get() => (
+            Some((top, bottom)) if self.charts.captions_inside.get() => (
                 None,
                 Some(Rc::new(FrameCaptions {
                     top,
                     bottom,
-                    color: self.palette.muted,
+                    color: self.nav.palette.muted,
                 })),
             ),
             captions => (captions, None),
@@ -1372,7 +1667,7 @@ impl Desktop {
             .series
             .first()
             .map(|s| s.color)
-            .unwrap_or(self.palette.accent);
+            .unwrap_or(self.nav.palette.accent);
         let flexible = !matches!(height, ChartHeight::Fixed(_));
         let caption_row = |(left, right): (String, String)| {
             div()
@@ -1382,7 +1677,7 @@ impl Desktop {
                 .gap_3()
                 .my(px(2.))
                 .text_size(theme::font(12.))
-                .text_color(self.palette.muted)
+                .text_color(self.nav.palette.muted)
                 .child(div().min_w_0().truncate().child(left))
                 .child(div().flex_shrink_0().child(right))
         };
@@ -1395,7 +1690,8 @@ impl Desktop {
             .when(!flexible, |d| d.flex_shrink_0());
         let (top, bottom) = outside.unzip();
         if let Some(top) = top {
-            frame = frame.child(caption_row(top));
+            // Its value at the end of the scale, over the bottom row's.
+            frame = frame.child(physical(caption_row(top)));
         }
         frame = frame.child(
             div()
@@ -1414,7 +1710,7 @@ impl Desktop {
                     if look.frame {
                         // Put the opaque matte behind the antialiased border. The rectangular
                         // plot clip can include corner texels that a rounded fill leaves clear.
-                        d.bg(self.palette.chart_surface).child(
+                        d.bg(self.nav.palette.chart_surface).child(
                             div()
                                 .size_full()
                                 .overflow_hidden()
@@ -1429,15 +1725,17 @@ impl Desktop {
                 }),
         );
         if let Some(bottom) = bottom {
-            frame = frame.child(caption_row(bottom));
+            // Under the time axis, which runs left to right in any interface.
+            frame = frame.child(physical(caption_row(bottom)));
         }
         if !look.legend.is_empty() {
             frame = frame.child(
-                self.legend(
+                self.legend_faded(
                     look.legend
                         .iter()
                         .map(|(name, dashed)| (name.clone(), color, *dashed))
                         .collect(),
+                    look.legend_fade,
                 ),
             );
         }
@@ -1446,6 +1744,15 @@ impl Desktop {
     }
     /// Lines under a chart naming its series, each with its stroke.
     pub(in crate::frontend) fn legend(&self, entries: Vec<(String, Hsla, bool)>) -> AnyElement {
+        self.legend_faded(entries, None)
+    }
+    /// A legend whose entry `fade.0` is drawn at opacity `fade.1`. The entry
+    /// keeps its place, so the others do not move as it comes and goes.
+    fn legend_faded(
+        &self,
+        entries: Vec<(String, Hsla, bool)>,
+        fade: Option<(usize, f32)>,
+    ) -> AnyElement {
         div()
             .flex()
             .flex_wrap()
@@ -1453,15 +1760,24 @@ impl Desktop {
             .gap_x_4()
             .mt(px(6.))
             .text_size(theme::font(12.))
-            .text_color(self.palette.muted)
-            .children(entries.into_iter().map(|(name, color, dashed)| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(swatch(color, dashed, px(14.)))
-                    .child(name)
-            }))
+            .text_color(self.nav.palette.muted)
+            .children(
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (name, color, dashed))| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when_some(
+                                fade.filter(|(faded, _)| *faded == index),
+                                |entry, (_, opacity)| entry.opacity(opacity),
+                            )
+                            .child(swatch(color, dashed, px(14.)))
+                            .child(name)
+                    }),
+            )
             .into_any_element()
     }
     /// A live chart with the legacy shorthand: solid series, the first one's name and scale as captions.
@@ -1482,7 +1798,9 @@ impl Desktop {
             };
         let lines = keys
             .iter()
-            .map(|(key, color)| Line::new(*key, *color).label(series_name(&self.snapshot, key)))
+            .map(|(key, color)| {
+                Line::new(*key, *color).label(series_name(self.snapshot.as_deref(), key))
+            })
             .collect::<Vec<_>>();
         let look = Look {
             caption: axes.then(|| {
@@ -1535,16 +1853,17 @@ impl Desktop {
             scale,
             interval: self.interval,
             locale: argus_core::i18n::locale(),
-            mode: self.chart_clock.borrow().mode,
+            mode: self.charts.clock.borrow().mode,
             paused: self.paused || self.control_paused,
             interactive: look.tooltip,
             grid: look.frame,
             format: look.format,
             network_bits: bits,
+            byte_unit: ByteUnit::current(),
         };
-        self.active_charts.borrow_mut().insert(id.into());
-        let render = self.render_count;
-        let mut entries = self.chart_entries.borrow_mut();
+        self.charts.active.borrow_mut().insert(id.into());
+        let render = self.nav.render_count.get();
+        let mut entries = self.charts.entries.borrow_mut();
         // Built in the previous desktop render too: on screen without a break.
         let continuous = entries
             .get(id)
@@ -1560,7 +1879,7 @@ impl Desktop {
                 return self.chart_frame(plot, height, &look);
             }
         }
-        let end = number(&self.snapshot, "timestamp");
+        let end = self.snapshot.as_ref().map_or(0., |s| s.timestamp as f64);
         let span = self.interval as f64
             * (motion::config()["chartSamples"]
                 .as_f64()
@@ -1571,9 +1890,16 @@ impl Desktop {
             .iter()
             .map(|line| {
                 let key = line.key.as_str();
-                let stable = model::series_key(&self.snapshot, key);
+                let stable = self
+                    .snapshot
+                    .as_deref()
+                    .and_then(|s| model::SeriesKey::from_path(s, key))
+                    .or_else(|| model::SeriesKey::parse(key));
                 let source = hash_of((&stable, line.factor.to_bits(), line.absolute));
-                let mut points = self.timeline.points(&stable).unwrap_or_default();
+                let mut points = stable
+                    .as_ref()
+                    .and_then(|stable| self.charts.timeline.points(stable))
+                    .unwrap_or_default();
                 if line.factor != 1. || line.absolute {
                     for (_, value) in &mut points {
                         *value =
@@ -1594,6 +1920,7 @@ impl Desktop {
                 )
                 .dashed(line.dashed)
                 .fill(line.fill)
+                .layer(line.layer)
                 .source(source)
             })
             .collect::<Vec<_>>();
@@ -1629,7 +1956,7 @@ impl Desktop {
             .map(|entry| entry.plot.borrow().readout.clone())
             .unwrap_or_default();
         let now = Instant::now();
-        let moving = self.chart_clock.borrow().mode != motion::Mode::Off
+        let moving = self.charts.clock.borrow().mode != motion::Mode::Off
             && !(self.paused || self.control_paused);
         match previous_max {
             Some(previous) if previous != max && moving => {
@@ -1679,17 +2006,24 @@ impl Desktop {
             interactive: look.tooltip,
             grid: look.frame,
             fill: true,
+            curve_fade: None,
             background_separate: false,
+            large_chart_layer: false,
+            dense_grid: false,
             smooth: true,
             ticks: None,
+            hatch: None,
             geometry_start: start,
             measured_width: width,
-            live_clock: Some(self.chart_clock.clone()),
+            live_clock: Some(self.charts.clock.clone()),
             image_surface,
             dash_phases,
             rescale,
             readout,
             captions: None,
+            redraw_alone: false,
+            raster_span: None,
+            corner: 0.,
         };
         let plot_rc = if let Some(entry) = entries.get_mut(id) {
             *entry.plot.borrow_mut() = plot;
@@ -1697,6 +2031,11 @@ impl Desktop {
             entry.plot.clone()
         } else {
             let plot_rc = Rc::new(RefCell::new(plot));
+            if id.starts_with(DEVICE_PREVIEW) {
+                self.charts
+                    .preview_count
+                    .set(self.charts.preview_count.get().saturating_add(1));
+            }
             entries.insert(
                 id.into(),
                 ChartEntry {
@@ -1720,6 +2059,7 @@ impl Desktop {
             .get::<Option<bool>>("motion.ui", None)
             .unwrap_or(system);
         cx.set_reduce_motion(!motion);
+        self.nav.icon_motions.set_still(!motion);
         // Native window transitions have their own choice, independent of the UI.
         crate::window_motion::set_enabled(
             self.host
@@ -1736,13 +2076,19 @@ impl Desktop {
                 (self.prefs.get::<Option<bool>>("motion.charts", None) == Some(false))
                     .then(|| "off".into())
             });
-        self.chart_clock.borrow_mut().mode = motion::Mode::parse(
+        self.charts.clock.borrow_mut().mode = motion::Mode::parse(
             saved
                 .as_deref()
                 .unwrap_or(if system { "fluid" } else { "off" }),
         );
         if self.options.fixture.is_some() && !self.fixture_samples {
-            self.chart_clock.borrow_mut().set_paused(true);
+            self.charts.clock.borrow_mut().set_paused(true);
+        }
+        if let Some(layer) = &self.charts.layer {
+            layer.update(cx, |layer, _| {
+                layer.pixel_timer = None;
+                layer.last_balanced_at = None;
+            });
         }
     }
     pub(in crate::frontend) fn schedule_chart_tick(
@@ -1750,33 +2096,119 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let active = matches!(self.page.as_str(), "processes" | "performance")
-            && self.modal.is_none()
+        // The history page's curves glide on a tick of their own.
+        self.schedule_history_glide(window, cx);
+        let active = matches!(self.nav.page, Page::Processes | Page::Performance)
+            && self.overlay.modal.is_none()
             && (self.options.fixture.is_none() || self.fixture_samples)
             && self.host.get_window("main").is_some_and(|w| {
                 w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
             });
-        if self.chart_tick_queued
-            || !active
-            || !self.chart_clock.borrow().moving()
-            || self.active_charts.borrow().is_empty()
+        if !active || !self.charts.clock.borrow().moving() || self.charts.active.borrow().is_empty()
         {
+            if let Some(layer) = &self.charts.layer {
+                layer.update(cx, |layer, _| layer.pixel_timer = None);
+            }
             return;
         }
-        self.chart_tick_queued = true;
+        if self.charts.tick_queued {
+            return;
+        }
+        let mode = self.charts.clock.borrow().mode;
+        let refresh = motion::frame_period(motion::Mode::Fluid, window.refresh_interval(cx));
+        if mode == motion::Mode::Pixel
+            && let Some(layer) = self.charts.layer.clone()
+        {
+            let now_instant = Instant::now();
+            let delay = layer
+                .read(cx)
+                .next_pixel_delay(&self.charts.clock.borrow(), now_instant);
+            match delay {
+                None => {
+                    layer.update(cx, |layer, _| layer.pixel_timer = None);
+                    return;
+                }
+                Some(delay) if delay > refresh => {
+                    let due = now_instant + delay;
+                    if layer
+                        .read(cx)
+                        .pixel_timer
+                        .as_ref()
+                        .is_some_and(|(existing, _)| *existing <= due + Duration::from_millis(2))
+                    {
+                        return;
+                    }
+                    let task = cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if let Some(layer) = &this.charts.layer {
+                                layer.update(cx, |layer, _| layer.pixel_timer = None);
+                            }
+                            this.schedule_chart_tick(window, cx);
+                        });
+                    });
+                    layer.update(cx, |layer, _| layer.pixel_timer = Some((due, task)));
+                    return;
+                }
+                Some(_) => {
+                    layer.update(cx, |layer, _| layer.pixel_timer = None);
+                }
+            }
+        } else if let Some(layer) = &self.charts.layer {
+            layer.update(cx, |layer, _| layer.pixel_timer = None);
+        }
+
+        let every = (motion::frame_period(mode, Some(refresh)).as_secs_f64()
+            / refresh.as_secs_f64())
+        .round()
+        .clamp(1., 16.) as u8;
+        let vblanks = if every > 1 {
+            self.charts
+                .layer
+                .as_ref()
+                .and_then(|layer| layer.read(cx).last_balanced_at)
+                .map_or(1, |last| {
+                    let target = refresh * u32::from(every);
+                    let remaining = target.saturating_sub(last.elapsed());
+                    ((remaining.as_secs_f64() / refresh.as_secs_f64())
+                        .round()
+                        .clamp(1., f64::from(every))) as u8
+                })
+        } else {
+            1
+        };
+        self.charts.tick_queued = true;
         let owner = cx.entity().downgrade();
-        window.on_next_frame(move |window, cx| {
+        window.on_next_frame_after_vblanks(vblanks, move |window, cx| {
             let _ = owner.update(cx, |this, cx| {
-                this.chart_tick_queued = false;
-                this.chart_frame = this.chart_frame.wrapping_add(1);
-                let mode = this.chart_clock.borrow().mode;
+                this.charts.tick_queued = false;
+                this.charts.frame = this.charts.frame.wrapping_add(1);
+                let mode = this.charts.clock.borrow().mode;
                 let refresh =
                     motion::frame_period(motion::Mode::Fluid, window.refresh_interval(cx));
                 let every = (motion::frame_period(mode, Some(refresh)).as_secs_f64()
                     / refresh.as_secs_f64())
                 .round()
-                .max(1.) as u64;
-                if this.chart_frame.is_multiple_of(every) {
+                .clamp(1., 16.) as u32;
+                let due = if every > 1 {
+                    let now = Instant::now();
+                    this.charts
+                        .layer
+                        .as_ref()
+                        .and_then(|layer| layer.read(cx).last_balanced_at)
+                        .is_none_or(|last| {
+                            now.saturating_duration_since(last) + refresh / 2 >= refresh * every
+                        })
+                } else {
+                    true
+                };
+                if due {
+                    if every > 1
+                        && let Some(layer) = &this.charts.layer
+                    {
+                        let now = Instant::now();
+                        layer.update(cx, |layer, _| layer.last_balanced_at = Some(now));
+                    }
                     this.animate_charts(window, cx);
                 }
                 this.schedule_chart_tick(window, cx);
@@ -1784,10 +2216,10 @@ impl Desktop {
         });
     }
     fn animate_charts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.chart_clock.borrow().moving() {
+        if !self.charts.clock.borrow().moving() {
             return;
         }
-        if let Some(layer) = &self.chart_layer {
+        if let Some(layer) = &self.charts.layer {
             layer.update(cx, |layer, cx| layer.advance(window, cx));
         }
     }
@@ -1910,7 +2342,7 @@ pub(super) fn series_format(key: &str) -> MetricFormat {
         MetricFormat::Count
     }
 }
-fn series_name(snapshot: &Value, key: &str) -> String {
+fn series_name(snapshot: Option<&argus_core::Snapshot>, key: &str) -> String {
     let field = key.rsplit('.').next().unwrap_or(key);
     let name = match field {
         "packageCelsius" => "common.resource.temperature",
@@ -1921,6 +2353,8 @@ fn series_name(snapshot: &Value, key: &str) -> String {
         "mem" | "memUsed" => "common.resource.memory",
         "disk" => "common.resource.disk",
         "net" | "network" => "common.resource.network",
+        "npu" => "common.resource.npu",
+        "util" if key.contains(".npus.") => "common.resource.npu",
         "gpu" | "util" => "common.resource.gpu",
         "rx" => "performance.network.receive",
         "tx" => "performance.network.send",
@@ -1944,8 +2378,10 @@ fn series_name(snapshot: &Value, key: &str) -> String {
         && parts[3] == "engines"
         && let (Ok(gpu), Ok(engine)) = (parts[2].parse::<usize>(), parts[4].parse::<usize>())
     {
-        return snapshot["hardware"]["gpus"][gpu]["info"]["engines"][engine]
-            .as_str()
+        return snapshot
+            .and_then(|s| s.hardware.gpus.get(gpu))
+            .and_then(|g| g.info.engines.get(engine))
+            .map(String::as_str)
             .unwrap_or_default()
             .into();
     }
@@ -1960,11 +2396,15 @@ pub(in crate::frontend) fn nice_max(value: f64) -> f64 {
 }
 #[cfg(test)]
 mod tests {
-    use super::{MetricFormat, READOUT_EVERY, Series, TimePlot, nice_max, segments, smooth_run};
+    use super::{
+        MetricFormat, READOUT_EVERY, Series, TimePlot, device_preview, nice_max,
+        retain_present_previews, segments, smooth_run,
+    };
     use crate::frontend::motion;
     use gpui_kit::gpui::{px, rgb};
     use std::{
         cell::{Cell, RefCell},
+        collections::{HashMap, HashSet},
         rc::Rc,
     };
     fn live_plot(clock: Rc<RefCell<motion::Clock>>) -> TimePlot {
@@ -1984,9 +2424,13 @@ mod tests {
             interactive: true,
             grid: false,
             fill: false,
+            curve_fade: None,
             background_separate: false,
+            large_chart_layer: false,
+            dense_grid: false,
             smooth: true,
             ticks: None,
+            hatch: None,
             geometry_start: 0.,
             measured_width: Rc::new(Cell::new(100.)),
             live_clock: Some(clock),
@@ -1995,6 +2439,9 @@ mod tests {
             rescale: Default::default(),
             readout: Default::default(),
             captions: None,
+            redraw_alone: false,
+            raster_span: None,
+            corner: 0.,
         }
     }
     #[test]
@@ -2036,6 +2483,32 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].len(), 1);
         assert_eq!(runs[1].len(), 1);
+    }
+    #[test]
+    fn previews_of_devices_gone_from_the_machine_leave_the_chart_maps() {
+        // Network adapters come and go, each under an id of its own (its
+        // LUID). After every pass of the device list the maps hold the
+        // other charts and the previews of the devices present, no more.
+        let mut charts = HashMap::<String, Rc<()>>::new();
+        let others = ["cpu-overall-plot", "cpu-0", "vital-network", "details-cpu"];
+        for id in others {
+            charts.insert(id.into(), Rc::default());
+        }
+        let disk = Rc::new(());
+        charts.insert(device_preview("disk:0"), disk.clone());
+        for luid in 0..32 {
+            let nic = format!("nic:{luid}");
+            let present = ["cpu", "memory", "disk:0", nic.as_str()];
+            retain_present_previews(&mut charts, &present.into_iter().collect::<HashSet<_>>());
+            for device in present {
+                charts.entry(device_preview(device)).or_default();
+            }
+            assert_eq!(charts.len(), others.len() + present.len(), "after {nic}");
+        }
+        // A device still present keeps its own state; one plugged in again
+        // starts afresh.
+        assert!(Rc::ptr_eq(&charts[&device_preview("disk:0")], &disk));
+        assert!(!charts.contains_key(&device_preview("nic:0")));
     }
     #[test]
     pub(in crate::frontend) fn scale_never_clips_the_observed_peak() {

@@ -91,6 +91,7 @@
   gap: 16px;
 }
 .package {
+  container: download-package / inline-size;
   display: flex;
   flex-direction: column;
   gap: 22px;
@@ -123,6 +124,9 @@
   gap: 14px;
 }
 .package-head h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  hyphens: auto;
   font-size: clamp(1.5rem, 1.25rem + 0.8vw, 1.875rem);
 }
 .package-icon {
@@ -164,6 +168,10 @@
   list-style: none;
   color: var(--ink-2);
 }
+@container download-package (max-width: 400px) {
+  .package-head { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px 14px; }
+  .package-badge { grid-column: 2; justify-self: start; margin-left: 0; }
+}
 .package-points li {
   display: flex;
   gap: 10px;
@@ -189,16 +197,29 @@
   margin-top: 0.2em;
   color: var(--series-net);
 }
+/* One row as wide as its label and the file's size, at the start of the card
+   as its text is. A label too long for the card wraps inside the button
+   rather than widening it, and a narrow card gives the button its whole
+   width to press. */
 .package-get {
-  justify-content: center;
-  height: 46px;
+  align-self: flex-start;
+  max-width: 100%;
+  min-width: min(100%, 220px);
+  height: auto;
+  min-height: 44px;
   margin-top: auto;
-  font-size: 1rem;
+  padding: 8px 22px;
+  white-space: normal;
+}
+.package-get .dl-label { min-width: 0; overflow-wrap: anywhere; }
+.package-get .package-size { white-space: nowrap; }
+@container download-package (max-width: 400px) {
+  .package-get { align-self: stretch; }
 }
 .package-size {
   padding-left: 10px;
   border-left: 1px solid color-mix(in srgb, currentColor 30%, transparent);
-  opacity: 0.8;
+  opacity: 0.9;
   font-size: 0.875rem;
 }
 .package-file {
@@ -401,10 +422,14 @@
 .dl-history time {
   color: var(--ink-3);
 }
-.dl-history-note {
+.dl-history-note,
+.dl-counts {
   margin-top: 10px;
   color: var(--ink-3);
   font-size: 0.8125rem;
+}
+.dl-release .dl-counts {
+  margin-top: -8px;
 }
 .dl-fine {
   display: flex;
@@ -663,6 +688,10 @@
   padding: 0 0 clamp(48px, 6vw, 72px);
   scroll-margin-top: calc(var(--header) + 32px);
 }
+.cl-release:nth-child(n + 3) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 560px;
+}
 /* A rule between releases; with some hidden by the filter, between the shown ones. */
 .cl-release:not([hidden]) ~ .cl-release {
   padding-top: clamp(40px, 5vw, 56px);
@@ -783,6 +812,13 @@
   flex: none;
   color: var(--series-io);
 }
+/* A release's notice, intro and groups stand as far apart as the release's
+   own parts; a group's badge then keeps clear of what is above it. */
+.release-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
 .cl-intro {
   color: var(--ink);
   font-size: 1.0625rem;
@@ -822,7 +858,7 @@
   padding: 3px 11px 3px 9px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--kind) 14%, transparent);
-  color: color-mix(in srgb, var(--kind) 70%, var(--ink));
+  color: color-mix(in srgb, var(--kind) 60%, var(--ink));
   font-weight: 600;
 }
 .cl-kind::before {

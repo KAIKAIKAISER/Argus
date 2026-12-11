@@ -68,6 +68,18 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct DispatchNodeId(usize);
 
+impl DispatchNodeId {
+    /// Argus patch: the node at `index` in a tree's list of nodes.
+    pub(crate) fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// Argus patch: where the node lies in its tree's list of nodes.
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+}
+
 pub(crate) struct DispatchTree {
     node_stack: Vec<DispatchNodeId>,
     pub(crate) context_stack: Vec<KeyContext>,
@@ -109,6 +121,28 @@ impl ReusedSubtree {
 
     pub fn contains_focus(&self) -> bool {
         self.contains_focus
+    }
+}
+
+/// Argus patch: a replay of a view's nodes in stretches, with nodes pushed
+/// anew between them in place of a view drawn again (`splice` in view.rs).
+/// [`DispatchTree::reuse_subtree`] closes every node it copied; here the last
+/// one stays open, so that what is drawn next goes inside it.
+#[derive(Default)]
+pub(crate) struct StretchReuse {
+    /// The source nodes whose copies are open, outermost first.
+    source_stack: Vec<DispatchNodeId>,
+    /// Each stretch copied so far: its range in the source and where its copy starts.
+    stretches: SmallVec<[(Range<usize>, usize); 4]>,
+}
+
+impl StretchReuse {
+    /// Where the copy of a source node copied in some stretch lies.
+    pub fn refresh_node_id(&self, node_id: DispatchNodeId) -> Option<DispatchNodeId> {
+        self.stretches
+            .iter()
+            .find(|(old, _)| old.contains(&node_id.0))
+            .map(|(old, new)| DispatchNodeId(node_id.0 - old.start + new))
     }
 }
 
@@ -307,6 +341,72 @@ impl DispatchTree {
         }
     }
 
+    /// Argus patch: copies the nodes of `old_range` as [`Self::reuse_subtree`]
+    /// does, continuing the stretches `reuse` copied before (a node may lie
+    /// inside one copied in an earlier stretch). The nodes copied stay open
+    /// until the next stretch, [`Self::reuse_enter`] or [`Self::finish_reuse`]
+    /// closes them. Returns whether the stretch holds the focused node.
+    pub fn reuse_stretch(
+        &mut self,
+        reuse: &mut StretchReuse,
+        old_range: Range<usize>,
+        source: &mut Self,
+        focus: Option<FocusId>,
+    ) -> bool {
+        let new_start = self.nodes.len();
+        let mut contains_focus = false;
+        for (source_node_id, source_node) in source
+            .nodes
+            .iter_mut()
+            .enumerate()
+            .skip(old_range.start)
+            .take(old_range.len())
+        {
+            let source_node_id = DispatchNodeId(source_node_id);
+            while let Some(source_ancestor) = reuse.source_stack.last() {
+                if source_node.parent == Some(*source_ancestor) {
+                    break;
+                } else {
+                    reuse.source_stack.pop();
+                    self.pop_node();
+                }
+            }
+            reuse.source_stack.push(source_node_id);
+            if source_node.focus_id.is_some() && source_node.focus_id == focus {
+                contains_focus = true;
+            }
+            self.move_node(source_node);
+        }
+        reuse.stretches.push((old_range, new_start));
+        contains_focus
+    }
+
+    /// Argus patch: closes the nodes copied since `parent` (a source node
+    /// whose copy is open), so that the nodes pushed next go inside its copy.
+    /// False, with every copied node closed, if `parent`'s copy is not open.
+    pub fn reuse_enter(&mut self, reuse: &mut StretchReuse, parent: DispatchNodeId) -> bool {
+        while let Some(open) = reuse.source_stack.last() {
+            if *open == parent {
+                return true;
+            }
+            reuse.source_stack.pop();
+            self.pop_node();
+        }
+        false
+    }
+
+    /// Argus patch: closes every node the stretches of `reuse` left open.
+    pub fn finish_reuse(&mut self, reuse: &mut StretchReuse) {
+        while reuse.source_stack.pop().is_some() {
+            self.pop_node();
+        }
+    }
+
+    /// Argus patch: the view a node was drawn for, if any.
+    pub fn node_view(&self, node_id: DispatchNodeId) -> Option<EntityId> {
+        self.nodes.get(node_id.0).and_then(|node| node.view_id)
+    }
+
     pub fn truncate(&mut self, index: usize) {
         for node in &self.nodes[index..] {
             if let Some(focus_id) = node.focus_id {
@@ -445,7 +545,7 @@ impl DispatchTree {
         }
     }
 
-    fn bindings_for_input(
+    pub(crate) fn bindings_for_input(
         &self,
         input: &[Keystroke],
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
@@ -586,7 +686,7 @@ impl DispatchTree {
     }
 
     pub fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> {
-        let mut current_node_id = self.view_node_ids.get(&view_id).copied();
+        let current_node_id = self.view_node_ids.get(&view_id).copied();
 
         std::iter::successors(
             current_node_id.map(|node_id| self.node(node_id)),
@@ -733,14 +833,6 @@ mod tests {
                     }
                 },
             );
-        }
-    }
-
-    impl IntoElement for PendingTextInputTestView {
-        type Element = Self;
-
-        fn into_element(self) -> Self::Element {
-            self
         }
     }
 
@@ -1117,7 +1209,7 @@ mod tests {
         fn dispatch(
             tree: &mut DispatchTree,
             pending: SmallVec<[Keystroke; 1]>,
-            key: &str,
+            key: &'static str,
             path: &DispatchPath,
         ) -> DispatchResult {
             tree.dispatch_key(pending, Keystroke::parse(key).unwrap(), path)
@@ -1211,14 +1303,6 @@ mod tests {
                 window.set_key_context(key_context);
                 window.handle_input(&self.focus_handle, self.clone(), cx);
                 window.on_action(std::any::TypeId::of::<TestAction>(), |_, _, _, _| {});
-            }
-        }
-
-        impl IntoElement for CustomElement {
-            type Element = Self;
-
-            fn into_element(self) -> Self::Element {
-                self
             }
         }
 
@@ -1351,6 +1435,14 @@ mod tests {
             let count_after_focus_change = *pending_input_changed_count.borrow();
             assert!(count_after_focus_change > *count_after_pending_for_assertion.borrow());
         });
+        assert_eq!(
+            cx.test_window(cx.window_handle())
+                .text_input_state_changes(),
+            [
+                crate::TextInputStateChange::FocusGained,
+                crate::TextInputStateChange::FocusLost,
+            ]
+        );
 
         cx.update(|window, cx| window.focus(&focus_handle, cx));
         cx.simulate_keystrokes("ctrl-b");
@@ -1366,6 +1458,18 @@ mod tests {
         cx.update(|_, _| {
             assert!(*pending_input_changed_count.borrow() > count_before_blur);
         });
+
+        let temporary_focus = cx.update(|window, cx| {
+            let handle = cx.focus_handle();
+            window.focus(&handle, cx);
+            handle
+        });
+        cx.simulate_keystrokes("ctrl-d");
+        cx.update(|window, _| assert!(window.has_pending_keystrokes()));
+        let count_before_drop = *pending_input_changed_count.borrow();
+        cx.update(|_, _| drop(temporary_focus));
+        cx.update(|window, _| assert!(window.pending_input_is_none()));
+        assert_eq!(*pending_input_changed_count.borrow(), count_before_drop + 1);
 
         cx.update(|window, cx| window.disable_focus(cx));
         cx.simulate_keystrokes("ctrl-d");

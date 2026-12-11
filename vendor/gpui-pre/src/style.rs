@@ -1,3 +1,5 @@
+#[path = "style/argus_mirror.rs"]
+mod argus_mirror;
 use std::{
     hash::{Hash, Hasher},
     iter, mem,
@@ -15,6 +17,38 @@ use collections::HashSet;
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Argus patch: a transform carried in a style ([`Styled::paint_transform`]),
+/// with the same meaning as a [`crate::LiveTransform`]'s value. Being part of
+/// the style, it also reaches an element that another component builds from a
+/// style refinement, such as a dialog surface whose opacity and shadow the
+/// component sets itself. A div paints its shadows, background, border and
+/// children inside it, about the centre of its bounds; layout and hit testing
+/// stay where they are. It is never serialized.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PaintTransform(pub crate::LiveTransformValue);
+
+impl Serialize for PaintTransform {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit()
+    }
+}
+
+impl<'de> Deserialize<'de> for PaintTransform {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <()>::deserialize(deserializer).map(|()| Self::default())
+    }
+}
+
+impl JsonSchema for PaintTransform {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "PaintTransform".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "type": "null" })
+    }
+}
 
 /// Use this struct for interfacing with the 'debug_below' styling from your own elements.
 /// If a parent element has this style set on it, then this struct will be set as a global in
@@ -300,6 +334,10 @@ pub struct Style {
 
     /// The opacity of this element
     pub opacity: Option<f32>,
+
+    /// Argus patch: a transform this element is painted inside, about the
+    /// centre of its bounds (see [`PaintTransform`]).
+    pub paint_transform: Option<PaintTransform>,
 
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
@@ -640,6 +678,17 @@ impl Style {
         bounds: Bounds<Pixels>,
         rem_size: Pixels,
     ) -> Option<ContentMask<Pixels>> {
+        self.overflow_mask_sides(bounds, rem_size, false)
+    }
+
+    /// Argus patch: `overflow_mask` for a box whose sides are `mirrored` (see
+    /// `argus_mirror`).
+    pub(crate) fn overflow_mask_sides(
+        &self,
+        bounds: Bounds<Pixels>,
+        rem_size: Pixels,
+        mirrored: bool,
+    ) -> Option<ContentMask<Pixels>> {
         match self.overflow {
             Point {
                 x: Overflow::Visible,
@@ -653,10 +702,12 @@ impl Style {
                     .border_color
                     .is_some_and(|color| !color.is_transparent())
                 {
-                    min.x += self.border_widths.left.to_pixels(rem_size);
-                    max.x -= self.border_widths.right.to_pixels(rem_size);
-                    min.y += self.border_widths.top.to_pixels(rem_size);
-                    max.y -= self.border_widths.bottom.to_pixels(rem_size);
+                    let border =
+                        argus_mirror::edges(self.border_widths.to_pixels(rem_size), mirrored);
+                    min.x += border.left;
+                    max.x -= border.right;
+                    min.y += border.top;
+                    max.y -= border.bottom;
                 }
 
                 let bounds = match (
@@ -692,6 +743,25 @@ impl Style {
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
+        let mirrored = crate::is_right_to_left_interface();
+        self.paint_sides(bounds, mirrored, window, cx, continuation);
+    }
+
+    /// Argus patch: `paint` for a box whose sides are `mirrored` (see
+    /// `argus_mirror`).
+    pub(crate) fn paint_sides(
+        &self,
+        bounds: Bounds<Pixels>,
+        mirrored: bool,
+        window: &mut Window,
+        cx: &mut App,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
+        // Argus patch: an element whose hover style only fills it left its
+        // two fills here; its background is then a quad that takes the hover
+        // fill in place (see `Window::paint_hover_background`).
+        let hover = window.pending_hover_background.take();
+
         #[cfg(debug_assertions)]
         if self.debug_below {
             cx.set_global(DebugBelow)
@@ -703,15 +773,20 @@ impl Style {
         }
 
         let rem_size = window.rem_size();
-        let corner_radii = self
-            .corner_radii
-            .to_pixels(rem_size)
-            .clamp_radii_for_quad_size(bounds.size);
+        // Argus patch: see `argus_mirror`.
+        let corner_radii = argus_mirror::corners(
+            self.corner_radii
+                .to_pixels(rem_size)
+                .clamp_radii_for_quad_size(bounds.size),
+            mirrored,
+        );
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
         let background_color = self.background.as_ref().and_then(Fill::color);
-        if background_color.is_some_and(|color| !color.is_transparent()) {
+        if let Some(hover) = &hover {
+            window.paint_hover_background(bounds, corner_radii, self.border_style, hover);
+        } else if background_color.is_some_and(|color| !color.is_transparent()) {
             let mut border_color = match background_color {
                 Some(color) => match color.tag {
                     BackgroundTag::Solid
@@ -742,7 +817,8 @@ impl Style {
         continuation(window, cx);
 
         if self.is_border_visible() {
-            let border_widths = self.border_widths.to_pixels(rem_size);
+            let border_widths =
+                argus_mirror::edges(self.border_widths.to_pixels(rem_size), mirrored);
             let mut background = self.border_color.unwrap_or_default();
             background.a = 0.;
             window.paint_quad(quad(
@@ -809,6 +885,7 @@ impl Default for Style {
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
+            paint_transform: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,
@@ -846,6 +923,32 @@ pub struct StrikethroughStyle {
 
     /// The color of the strikethrough.
     pub color: Option<Hsla>,
+}
+
+/// The two fills of an element whose hover style sets a solid background and
+/// nothing else, left with the window for [`Style::paint`]
+/// (`Window::pending_hover_background`).
+pub(crate) struct HoverBackground {
+    pub(crate) link: std::rc::Rc<crate::scene::HoverQuadLink>,
+    /// The fill at rest, if the element has one.
+    pub(crate) base: Option<Background>,
+    /// The fill under the pointer.
+    pub(crate) hover: Background,
+    /// Whether the element is painted hovered.
+    pub(crate) hovered: bool,
+}
+
+impl StyleRefinement {
+    /// The solid background this refinement sets, if that is all it sets.
+    pub(crate) fn background_alone(&self) -> Option<Background> {
+        let background = self.background.as_ref()?.color()?;
+        background.as_solid()?;
+        let rest = StyleRefinement {
+            background: None,
+            ..self.clone()
+        };
+        (rest == StyleRefinement::default()).then_some(background)
+    }
 }
 
 /// The kinds of fill that can be applied to a shape.
@@ -1347,7 +1450,7 @@ mod tests {
             "Combining empty styles should not produce a non-empty style."
         );
 
-        let mut style_b = HighlightStyle {
+        let style_b = HighlightStyle {
             color: Some(red()),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(2.),
@@ -1377,7 +1480,7 @@ mod tests {
             "Blending a style with an empty style should not change the style."
         );
 
-        let mut style_c = expected_style;
+        let style_c = expected_style;
 
         let style_d = HighlightStyle {
             color: Some(blue().alpha(0.7)),

@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{LibraryLoader::GetModuleHandleW, StationsAndDesktops::*},
-        UI::{Shell::GetWindowSubclass, WindowsAndMessaging::*},
+        UI::WindowsAndMessaging::*,
     },
     core::{PCWSTR, w},
 };
@@ -22,9 +22,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
-#[test]
-#[ignore = "creates windows on an inactive desktop"]
-fn disabling_window_motion_releases_native_commands_and_cleans_an_active_fade() {
+/// Whether a change of visibility is under way, and the placement to save,
+/// are the process's, as is the name of the desktop: one window at a time.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn with_window(test: impl FnOnce(HWND) + Send + 'static) {
+    let _alone = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let name: Vec<u16> = format!("ArgusWindowMotion-{}", std::process::id())
         .encode_utf16()
         .chain(Some(0))
@@ -88,7 +93,21 @@ fn disabling_window_motion_releases_native_commands_and_cleans_an_active_fade() 
             }
         }
         let _window = Owned(hwnd);
-        install(hwnd);
+        test(hwnd);
+    })
+    .join();
+    stop.send(()).unwrap();
+    monitor.join().unwrap();
+    // Windows may retain helper threads until this short-lived test process exits.
+    let _ = unsafe { CloseDesktop(desktop) };
+    result.unwrap();
+}
+
+#[test]
+#[ignore = "creates windows on an inactive desktop"]
+fn disabling_window_motion_releases_native_commands_and_cleans_an_active_fade() {
+    with_window(|hwnd| unsafe {
+        install(hwnd, crate::shell::resync_visibility);
         perform(hwnd, Op::Enable(false));
         SetWindowPos(
             hwnd,
@@ -100,8 +119,7 @@ fn disabling_window_motion_releases_native_commands_and_cleans_an_active_fade() 
             SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
         )
         .unwrap();
-        let mut raw = 0;
-        assert!(GetWindowSubclass(hwnd, Some(procedure), SUBCLASS, Some(&mut raw)).as_bool());
+        let raw = crate::subclass::data(hwnd, Some(procedure), SUBCLASS).unwrap();
         let state = &*(raw as *const Motion);
         for command in [SC_MINIMIZE, SC_RESTORE] {
             SendMessageW(
@@ -129,15 +147,33 @@ fn disabling_window_motion_releases_native_commands_and_cleans_an_active_fade() 
             Some(LPARAM(0)),
         );
         assert!(!IsZoomed(hwnd).as_bool());
+        assert!(!state.suppressed.get());
         perform(hwnd, Op::Enable(true));
+        // A shown window keeps the system's maximize and restore animation.
+        assert!(!state.suppressed.get());
+        for command in [SC_MAXIMIZE, SC_RESTORE] {
+            SendMessageW(
+                hwnd,
+                WM_SYSCOMMAND,
+                Some(WPARAM(command as usize)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(IsZoomed(hwnd).as_bool(), command == SC_MAXIMIZE);
+            assert!(state.fade.get().is_none());
+            assert!(!state.suppressed.get());
+        }
+        // Restoring from maximized stays a native command.
+        assert_eq!(COMMANDS.get(), (1, 3));
         SendMessageW(
             hwnd,
             WM_SYSCOMMAND,
             Some(WPARAM(SC_MINIMIZE as usize)),
             Some(LPARAM(0)),
         );
-        assert_eq!(COMMANDS.get(), (1, 2));
+        assert_eq!(COMMANDS.get(), (1, 3));
         assert!(state.fade.get().is_some());
+        // The fade suppresses DWM transitions before the window minimizes.
+        assert!(state.suppressed.get());
         assert!(state.ticker.borrow().is_some());
         assert_ne!(
             GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0,
@@ -147,6 +183,7 @@ fn disabling_window_motion_releases_native_commands_and_cleans_an_active_fade() 
         assert!(IsIconic(hwnd).as_bool());
         assert!(state.fade.get().is_none());
         assert!(state.ticker.borrow().is_none());
+        assert!(!state.suppressed.get());
         assert!(!super::is_leaving());
         assert_eq!(
             GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0,
@@ -158,7 +195,7 @@ fn disabling_window_motion_releases_native_commands_and_cleans_an_active_fade() 
             Some(WPARAM(SC_RESTORE as usize)),
             Some(LPARAM(0)),
         );
-        assert_eq!(COMMANDS.get(), (1, 3));
+        assert_eq!(COMMANDS.get(), (1, 4));
         perform(hwnd, Op::Go(Target::Hidden));
         assert!(!IsWindowVisible(hwnd).as_bool());
         perform(hwnd, Op::Go(Target::Shown));
@@ -169,8 +206,13 @@ fn disabling_window_motion_releases_native_commands_and_cleans_an_active_fade() 
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
         SetLayeredWindowAttributes(hwnd, COLORREF(0), 180, LWA_ALPHA).unwrap();
         perform(hwnd, Op::Enable(true));
+        assert!(!state.suppressed.get());
         perform(hwnd, Op::Go(Target::Hidden));
+        // Without a fade, the hidden window still returns without the system's zoom.
+        assert!(!IsWindowVisible(hwnd).as_bool());
+        assert!(state.suppressed.get());
         perform(hwnd, Op::Enable(false));
+        assert!(!state.suppressed.get());
         let mut alpha = 0;
         GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).unwrap();
         assert_eq!(alpha, 180);
@@ -178,11 +220,80 @@ fn disabling_window_motion_releases_native_commands_and_cleans_an_active_fade() 
             GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0,
             0
         );
-    })
-    .join();
-    stop.send(()).unwrap();
-    monitor.join().unwrap();
-    // Windows may retain helper threads until this short-lived test process exits.
-    let _ = unsafe { CloseDesktop(desktop) };
-    result.unwrap();
+    });
+}
+
+#[test]
+#[ignore = "creates windows on an inactive desktop"]
+fn window_placement_survives_hiding_and_reopening() {
+    use crate::window_state;
+    use argus_app::preferences::{WindowPlacement, save_window, window};
+
+    let file = std::env::temp_dir().join(format!(
+        "argus-window-placement-{}.json",
+        std::process::id()
+    ));
+    let rect = [90, 80, 890, 680];
+    save_window(
+        &file,
+        WindowPlacement {
+            rect,
+            maximized: true,
+        },
+    )
+    .unwrap();
+    for (maximized, visible_start) in [(true, false), (false, true), (true, true)] {
+        let file = file.clone();
+        let saved = WindowPlacement { rect, maximized };
+        with_window(move |hwnd| unsafe {
+            if visible_start {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                )
+                .unwrap();
+            }
+            window_state::install(hwnd, file.clone());
+            install(hwnd, crate::shell::resync_visibility);
+            perform(hwnd, Op::Enable(false));
+            assert_eq!(IsWindowVisible(hwnd).as_bool(), visible_start);
+            window_state::prepare_show(hwnd);
+            super::show(hwnd);
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert_eq!(IsZoomed(hwnd).as_bool(), maximized, "first show");
+
+            for animate in [false, true] {
+                super::hide(hwnd);
+                assert!(!IsWindowVisible(hwnd).as_bool());
+                perform(hwnd, Op::Enable(animate));
+                super::show(hwnd);
+                assert_eq!(IsZoomed(hwnd).as_bool(), maximized, "show from tray");
+                perform(hwnd, Op::Enable(false));
+            }
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            assert!(IsIconic(hwnd).as_bool());
+            window_state::flush();
+            assert_eq!(window(&file), Some(saved), "save while minimized");
+            super::show(hwnd);
+            assert_eq!(IsZoomed(hwnd).as_bool(), maximized, "restore from taskbar");
+
+            // The next window reads the placement left by this one.
+            let _ = ShowWindow(hwnd, if maximized { SW_RESTORE } else { SW_MAXIMIZE });
+            super::hide(hwnd);
+            window_state::flush();
+            assert_eq!(
+                window(&file),
+                Some(WindowPlacement {
+                    rect,
+                    maximized: !maximized
+                })
+            );
+        });
+    }
+    std::fs::remove_file(file).unwrap();
 }

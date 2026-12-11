@@ -1,784 +1,97 @@
-use std::fs::{self, OpenOptions};
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::FromRawHandle;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+mod health;
+mod scm;
+mod tx;
+mod uac;
 
-use argus_core::tr;
-use serde::Serialize;
-use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
-    FILE_SHARE_READ,
-};
-use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Services::*;
-use windows::Win32::System::Threading::{
-    GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-};
-use windows::Win32::UI::Shell::{
-    FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
-    SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
-};
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-use windows::core::{PCWSTR, PWSTR};
-
-use crate::security;
-use crate::util::{
-    FOREIGN_SERVICE, Handle, OTHER_OWNER, Result, TASK_MANAGER_FOLLOW, io, message, wide, win,
-};
-
-static MANAGING: AtomicBool = AtomicBool::new(false);
-const OWNER_FILE: &str = "owner.sid";
-const LOCK_FILE: &str = "install.lock";
-
-#[derive(Default)]
-struct StoppedFailure(Option<(u32, u32)>);
-
-impl StoppedFailure {
-    fn observe(&mut self, status: Option<&SERVICE_STATUS_PROCESS>) -> Option<(u32, u32)> {
-        let failure = status
-            .filter(|s| s.dwCurrentState == SERVICE_STOPPED && s.dwWin32ExitCode != 0)
-            .map(|s| (s.dwWin32ExitCode, s.dwServiceSpecificExitCode));
-        let changed = std::mem::replace(&mut self.0, failure) != failure;
-        failure.filter(|_| changed)
-    }
-}
-
-fn note_state(status: Option<&SERVICE_STATUS_PROCESS>) {
-    static STOPPED: Mutex<StoppedFailure> = Mutex::new(StoppedFailure(None));
-    // SCM retains the last exit code until the next start. Polling that same
-    // stopped state is not another failure; recovery re-arms the observation.
-    let failure = STOPPED.lock().unwrap().observe(status);
-    if let Some((code, specific)) = failure {
-        argus_core::diagnostics::warn(
-            "privileged service stopped",
-            format!(
-                "{}; service_specific_exit={specific}",
-                argus_core::diagnostics::code(code),
-            ),
-        );
-    }
-}
-
-struct Service(SC_HANDLE);
-impl Drop for Service {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseServiceHandle(self.0);
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceStatus {
-    pub state: &'static str,
-    pub authorized: bool,
-    pub version: Option<String>,
-    pub error: Option<String>,
-    /// The running service speaks another protocol (`error` says so too):
-    /// updating it is what reconnects, unlike a failure that may pass.
-    pub incompatible: bool,
-    #[serde(skip)]
-    pub(crate) error_code: Option<u32>,
-}
-
-pub(crate) fn directory() -> Result<PathBuf> {
-    let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }
-        .map_err(win)?;
-    let base = unsafe { raw.to_string() }.map_err(|_| 87u32);
-    unsafe {
-        CoTaskMemFree(Some(raw.0.cast()));
-    }
-    Ok(PathBuf::from(base?).join(if cfg!(debug_assertions) {
-        "Argus Privileged Dev"
-    } else {
-        "Argus Privileged"
-    }))
-}
-
-pub(crate) fn owner(dir: &Path) -> Result<String> {
-    let path = dir.join(OWNER_FILE);
-    let _guard = security::protect_directory(&path)?;
-    if fs::metadata(&path).map_err(io)?.len() > 184 {
-        return Err(87);
-    }
-    let sid = fs::read_to_string(path).map_err(io)?;
-    security::validate_sid(&sid)?;
-    Ok(sid)
-}
-
-fn scm(access: u32) -> Result<Service> {
-    crate::util::stage(
-        "service OpenSCManagerW",
-        unsafe { OpenSCManagerW(None, None, access) }
-            .map(Service)
-            .map_err(win),
-    )
-}
-
-fn open(manager: &Service, access: u32) -> Result<Option<Service>> {
-    match unsafe {
-        OpenServiceW(
-            manager.0,
-            PCWSTR(wide(crate::SERVICE_NAME).as_ptr()),
-            access,
-        )
-    } {
-        Ok(h) => Ok(Some(Service(h))),
-        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
-            note_state(None);
-            Ok(None)
-        }
-        Err(e) => crate::util::stage("service OpenServiceW", Err(win(e))),
-    }
-}
-
-fn query(service: &Service) -> Result<SERVICE_STATUS_PROCESS> {
-    let mut status = SERVICE_STATUS_PROCESS::default();
-    let mut needed = 0;
-    unsafe {
-        QueryServiceStatusEx(
-            service.0,
-            SC_STATUS_PROCESS_INFO,
-            Some(std::slice::from_raw_parts_mut(
-                (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
-                std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
-            )),
-            &mut needed,
-        )
-    }
-    .map_err(win)
-    .inspect_err(|code| {
-        argus_core::diagnostics::warn(
-            "service QueryServiceStatusEx",
-            argus_core::diagnostics::code(*code),
-        )
-    })?;
-    note_state(Some(&status));
-    Ok(status)
-}
-
-/// Refuse an unrelated same-name service, even when an administrator invokes
-/// the helper. Only versioned copies under our pinned protected folder qualify.
-fn binary(service: &Service, dir: &Path) -> Result<PathBuf> {
-    let mut needed = 0;
-    unsafe {
-        let _ = QueryServiceConfigW(service.0, None, 0, &mut needed);
-    }
-    if needed == 0 || needed > 64 * 1024 {
-        return Err(FOREIGN_SERVICE);
-    }
-    let mut data = vec![0u64; (needed as usize).div_ceil(8)];
-    let config = data.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-    unsafe { QueryServiceConfigW(service.0, Some(config), needed, &mut needed) }.map_err(win)?;
-    let config = unsafe { &*config };
-    let command = unsafe { config.lpBinaryPathName.to_string() }.map_err(|_| FOREIGN_SERVICE)?;
-    let account = unsafe { config.lpServiceStartName.to_string() }.map_err(|_| FOREIGN_SERVICE)?;
-    if config.dwServiceType != SERVICE_WIN32_OWN_PROCESS
-        || !account.eq_ignore_ascii_case("LocalSystem")
-    {
-        return Err(FOREIGN_SERVICE);
-    }
-    let path = command
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix(&format!("\" {}", crate::SERVICE_ARG)))
-        .ok_or(FOREIGN_SERVICE)?;
-    let path = PathBuf::from(path);
-    let filename = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or(FOREIGN_SERVICE)?;
-    if path.parent() != Some(dir)
-        || !filename.starts_with("argus-service-")
-        || !filename.ends_with(".exe")
-    {
-        return Err(FOREIGN_SERVICE);
-    }
-    Ok(path)
-}
-
-pub fn status() -> std::result::Result<ServiceStatus, String> {
-    crate::util::stage("privileged service status", inspect()).map_err(message)
-}
-
-fn inspect() -> Result<ServiceStatus> {
-    let manager = scm(SC_MANAGER_CONNECT)?;
-    let Some(service) = open(&manager, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)? else {
-        return Ok(ServiceStatus {
-            state: "notInstalled",
-            authorized: false,
-            version: None,
-            error: None,
-            incompatible: false,
-            error_code: None,
-        });
-    };
-    let dir = directory()?;
-    let _parent = security::protect_directory(dir.parent().ok_or(87u32)?)?;
-    let _guard = security::protect_directory(&dir)?;
-    binary(&service, &dir)?;
-    let authorized = owner(&dir)? == security::current_sid()?;
-    let s = query(&service)?;
-    let mut status = ServiceStatus {
-        state: match s.dwCurrentState {
-            SERVICE_RUNNING => "running",
-            SERVICE_STOPPED => "stopped",
-            SERVICE_START_PENDING => "startPending",
-            SERVICE_STOP_PENDING => "stopPending",
-            _ => "unavailable",
-        },
-        authorized,
-        version: None,
-        error: None,
-        incompatible: false,
-        error_code: None,
-    };
-    if s.dwCurrentState == SERVICE_RUNNING && authorized {
-        note_ping(
-            &mut status,
-            crate::pipe::request(crate::PIPE_NAME, s.dwProcessId, crate::Operation::Ping),
-        );
-    } else if !authorized {
-        status.error_code = Some(OTHER_OWNER);
-        status.error = Some(message(OTHER_OWNER));
-    } else if s.dwCurrentState == SERVICE_STOPPED && s.dwWin32ExitCode != 0 {
-        status.error_code = Some(s.dwWin32ExitCode);
-        status.error = Some(message(s.dwWin32ExitCode));
-    }
-    Ok(status)
-}
-
-/// Records what a Ping of the running service of this account answered.
-fn note_ping(status: &mut ServiceStatus, ping: Result<crate::Reply>) {
-    let code = match ping {
-        Ok(crate::Reply::Pong { version, .. }) => {
-            status.version = Some(version);
-            return;
-        }
-        // Only a service of another protocol answers a Ping otherwise.
-        Ok(_) => crate::util::INCOMPATIBLE,
-        Err(e) => e,
-    };
-    status.incompatible = code == crate::util::INCOMPATIBLE;
-    status.error_code = Some(code);
-    status.error = Some(message(code));
-}
-
-pub(crate) fn running_pid() -> Result<Option<u32>> {
-    let manager = scm(SC_MANAGER_CONNECT)?;
-    let Some(service) = open(&manager, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)? else {
-        return Ok(None);
-    };
-    let dir = directory()?;
-    let _parent = security::protect_directory(dir.parent().ok_or(87u32)?)?;
-    let _guard = security::protect_directory(&dir)?;
-    binary(&service, &dir)?;
-    if owner(&dir)? != security::current_sid()? {
-        return Ok(None);
-    }
-    let s = query(&service)?;
-    Ok((s.dwCurrentState == SERVICE_RUNNING).then_some(s.dwProcessId))
-}
-
-fn wait(service: &Service, wanted: SERVICE_STATUS_CURRENT_STATE) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let s = query(service)?;
-        if s.dwCurrentState == wanted {
-            return Ok(());
-        }
-        if wanted == SERVICE_RUNNING && s.dwCurrentState == SERVICE_STOPPED {
-            argus_core::diagnostics::warn(
-                "service stopped while starting",
-                format!(
-                    "state={}; win32_exit={}; service_specific_exit={}; checkpoint={}; wait_hint={}",
-                    s.dwCurrentState.0,
-                    s.dwWin32ExitCode,
-                    s.dwServiceSpecificExitCode,
-                    s.dwCheckPoint,
-                    s.dwWaitHint
-                ),
-            );
-            return Err(if s.dwWin32ExitCode == 0 {
-                1067
-            } else {
-                s.dwWin32ExitCode
-            });
-        }
-        if Instant::now() >= deadline {
-            argus_core::diagnostics::warn(
-                "service state transition timed out",
-                format!(
-                    "wanted={}; actual={}; win32_exit={}; service_specific_exit={}; checkpoint={}; wait_hint={}",
-                    wanted.0,
-                    s.dwCurrentState.0,
-                    s.dwWin32ExitCode,
-                    s.dwServiceSpecificExitCode,
-                    s.dwCheckPoint,
-                    s.dwWaitHint
-                ),
-            );
-            return Err(1460);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn start(service: &Service) -> Result<()> {
-    if query(service)?.dwCurrentState == SERVICE_RUNNING {
-        return Ok(());
-    }
-    crate::util::stage(
-        "service StartServiceW",
-        unsafe { StartServiceW(service.0, None) }.map_err(win),
-    )?;
-    wait(service, SERVICE_RUNNING)
-}
-
-fn stop(service: &Service) -> Result<()> {
-    let status = query(service)?;
-    // SERVICE_STOPPED is reported before ServiceMain returns. Keep the process
-    // handle and wait for exit as well before replacing/deleting its image.
-    let process = if status.dwProcessId != 0 {
-        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, status.dwProcessId) } {
-            Ok(h) => Some(Handle(h)),
-            Err(e)
-                if e.code() == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() =>
-            {
-                None
-            }
-            Err(e) => return Err(win(e)),
-        }
-    } else {
-        None
-    };
-    match query(service)?.dwCurrentState {
-        SERVICE_STOPPED => {}
-        SERVICE_STOP_PENDING => {}
-        _ => {
-            let mut s = SERVICE_STATUS::default();
-            crate::util::stage(
-                "service ControlService STOP",
-                unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut s) }.map_err(win),
-            )?;
-        }
-    }
-    wait(service, SERVICE_STOPPED)?;
-    if let Some(process) = process
-        && unsafe { WaitForSingleObject(process.0, 30_000) } != WAIT_OBJECT_0
-    {
-        return Err(1460);
-    }
-    Ok(())
-}
-
-fn command(path: &Path) -> Vec<u16> {
-    wide(&format!("\"{}\" {}", path.display(), crate::SERVICE_ARG))
-}
-
-fn set_binary(service: &Service, path: &Path) -> Result<()> {
-    crate::util::file_stage(
-        "service ChangeServiceConfigW",
-        path,
-        unsafe {
-            ChangeServiceConfigW(
-                service.0,
-                SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_START_TYPE(SERVICE_NO_CHANGE),
-                SERVICE_ERROR(SERVICE_NO_CHANGE),
-                PCWSTR(command(path).as_ptr()),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
-        .map_err(win),
-    )
-}
-
-fn copy_binary(dir: &Path) -> Result<PathBuf> {
-    crate::util::file_stage("service executable copy", dir, copy_binary_inner(dir))
-}
-
-fn copy_binary_inner(dir: &Path) -> Result<PathBuf> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| 87u32)?
-        .as_nanos();
-    let path = dir.join(format!("argus-service-{}-{stamp}.exe", std::process::id()));
-    let source_path = std::env::current_exe().map_err(io)?;
-    let mut source = crate::util::file_stage(
-        "service source executable open",
-        &source_path,
-        fs::File::open(&source_path).map_err(io),
-    )?;
-    let mut dest = new_protected_file(&path)?;
-    let result = std::io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all());
-    drop(dest);
-    if let Err(e) = result {
-        argus_core::diagnostics::file_failure("service executable copy and flush", &path, &e);
-        let _ = fs::remove_file(&path);
-        return Err(io(e));
-    }
-    Ok(path)
-}
-
-pub(crate) fn new_protected_file(path: &Path) -> Result<fs::File> {
-    let sd = security::directory_descriptor()?;
-    let h = unsafe {
-        CreateFileW(
-            PCWSTR(wide(&path.to_string_lossy()).as_ptr()),
-            FILE_GENERIC_WRITE.0,
-            FILE_SHARE_READ,
-            Some(&sd.attributes()),
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-    }
-    .map_err(win)
-    .inspect_err(|code| {
-        argus_core::diagnostics::warn(
-            "protected file CreateFileW",
-            format!(
-                "{}; path={}",
-                argus_core::diagnostics::code(*code),
-                argus_core::diagnostics::path(path)
-            ),
-        )
-    })?;
-    Ok(unsafe { fs::File::from_raw_handle(h.0) })
-}
-
-fn install_or_update(
-    manager: &Service,
-    existing: Option<&Service>,
-    dir: &Path,
-    sid: &str,
-) -> Result<()> {
-    let old = existing.map(|s| binary(s, dir)).transpose()?;
-    let was_running = existing
-        .map(|s| query(s).map(|q| q.dwCurrentState == SERVICE_RUNNING))
-        .transpose()?
-        .unwrap_or(false);
-    if dir.join(OWNER_FILE).exists() && owner(dir)? != sid {
-        return Err(OTHER_OWNER);
-    }
-    let new = copy_binary(dir)?;
-    let result = (|| {
-        if let Some(service) = existing {
-            stop(service)?;
-            if let Err(e) = set_binary(service, &new).and_then(|_| start(service)) {
-                // Do not delete the new binary unless rollback actually succeeds.
-                stop(service)?;
-                set_binary(service, old.as_ref().ok_or(FOREIGN_SERVICE)?)?;
-                if was_running {
-                    start(service)?;
-                }
-                return Err(e);
-            }
-        } else {
-            if !dir.join(OWNER_FILE).exists() {
-                use std::io::Write;
-                let mut file = new_protected_file(&dir.join(OWNER_FILE))?;
-                file.write_all(sid.as_bytes())
-                    .and_then(|_| file.sync_all())
-                    .map_err(io)?;
-            }
-            let service = Service(
-                unsafe {
-                    CreateServiceW(
-                        manager.0,
-                        PCWSTR(wide(crate::SERVICE_NAME).as_ptr()),
-                        PCWSTR(
-                            wide(&if cfg!(debug_assertions) {
-                                tr!("service.displayNameDev")
-                            } else {
-                                tr!("service.displayName")
-                            })
-                            .as_ptr(),
-                        ),
-                        SERVICE_ALL_ACCESS,
-                        SERVICE_WIN32_OWN_PROCESS,
-                        SERVICE_AUTO_START,
-                        SERVICE_ERROR_NORMAL,
-                        PCWSTR(command(&new).as_ptr()),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                }
-                .map_err(win)
-                .inspect_err(|code| {
-                    argus_core::diagnostics::warn(
-                        "service CreateServiceW",
-                        argus_core::diagnostics::code(*code),
-                    )
-                })?,
-            );
-            let mut desc_text = wide(&tr!("service.description"));
-            let desc = SERVICE_DESCRIPTIONW {
-                lpDescription: PWSTR(desc_text.as_mut_ptr()),
-            };
-            unsafe {
-                let _ = ChangeServiceConfig2W(
-                    service.0,
-                    SERVICE_CONFIG_DESCRIPTION,
-                    Some((&desc as *const SERVICE_DESCRIPTIONW).cast()),
-                );
-            }
-            if let Err(e) = start(&service) {
-                stop(&service)?;
-                unsafe { DeleteService(service.0) }.map_err(win)?;
-                return Err(e);
-            }
-        }
-        Ok(())
-    })();
-    if result.is_ok() {
-        if let Some(old) = old {
-            let _ = fs::remove_file(old);
-        }
-    } else {
-        // Preserve whichever binary the SCM still references after a failed
-        // rollback. A failed repair must not make the service unbootable.
-        let referenced = open(manager, SERVICE_QUERY_CONFIG)?.and_then(|s| binary(&s, dir).ok());
-        if referenced.as_ref() != Some(&new) {
-            let _ = fs::remove_file(new);
-        }
-        if referenced.is_none() {
-            let _ = fs::remove_file(dir.join(OWNER_FILE));
-        }
-    }
-    result
-}
-
-pub(crate) fn run_helper(action: &str, sid: &str) -> Result<()> {
-    if !matches!(action, "install" | "update" | "start" | "uninstall") {
-        return Err(87);
-    }
-    // Uninstalling authorizes nobody, and an uninstaller may run as SYSTEM
-    // (deployment tools do), whose SID is not a user account's.
-    if action != "uninstall" {
-        security::validate_sid(sid)?;
-    }
-    if !argus_core::privilege::is_elevated() {
-        return Err(5);
-    }
-    let manager = scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
-    let existing = open(&manager, SERVICE_ALL_ACCESS)?;
-    let dir = directory()?;
-    let _parent = security::protect_directory(dir.parent().ok_or(87u32)?)?;
-    if action == "install" {
-        if existing.is_some() {
-            return Err(1073);
-        }
-        let sd = security::directory_descriptor()?;
-        if let Err(e) = unsafe {
-            CreateDirectoryW(
-                PCWSTR(wide(&dir.to_string_lossy()).as_ptr()),
-                Some(&sd.attributes()),
-            )
-        } {
-            let code = win(e);
-            if code != 183 {
-                return Err(code);
-            }
-        }
-    }
-    let guard = security::protect_directory(&dir)?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(dir.join(LOCK_FILE))
-        .map_err(io)
-        .inspect_err(|code| {
-            argus_core::diagnostics::warn(
-                "service management lock",
-                format!(
-                    "{}; path={}",
-                    argus_core::diagnostics::code(*code),
-                    argus_core::diagnostics::path(&dir.join(LOCK_FILE))
-                ),
-            )
-        })?;
-    let result = match action {
-        "install" | "update" => {
-            if action == "update" && existing.is_none() {
-                return Err(1060);
-            }
-            // An enabled replacement comes along and stays on: its files are
-            // apart from the service's and its launcher does not need it.
-            // Anything else is restored first: never retire service/recovery
-            // files while IFEO still owns them.
-            let followed = action == "update"
-                && crate::taskmgr::follow_update(&dir).map_err(|_| TASK_MANAGER_FOLLOW)?;
-            if !followed {
-                restore_task_manager(&dir)?;
-            }
-            install_or_update(&manager, existing.as_ref(), &dir, sid)
-        }
-        "start" => {
-            let s = existing.as_ref().ok_or(1060u32)?;
-            binary(s, &dir)?;
-            if owner(&dir)? != sid {
-                return Err(OTHER_OWNER);
-            }
-            start(s)
-        }
-        "uninstall" => {
-            restore_task_manager(&dir)?;
-            let s = existing.as_ref().ok_or(1060u32)?;
-            let exe = binary(s, &dir)?;
-            stop(s)?;
-            unsafe { DeleteService(s.0) }.map_err(win)?;
-            drop(existing);
-            fs::remove_file(exe).map_err(io)?;
-            fs::remove_file(dir.join(OWNER_FILE)).map_err(io)
-        }
-        _ => unreachable!(),
-    };
-    drop(lock);
-    drop(guard);
-    if action == "uninstall" && result.is_ok() {
-        fs::remove_file(dir.join(LOCK_FILE)).map_err(io)?;
-        // Never recursively delete: preserve any unrelated or leftover files.
-        match fs::remove_dir(&dir) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(145) => {}
-            Err(e) => return Err(io(e)),
-        }
-    }
-    result
-}
-
-/// Restores the system task manager before the service changes, then deletes
-/// the interface copies nothing names any more (older versions left them).
-/// The caller holds install.lock.
-fn restore_task_manager(dir: &Path) -> Result<()> {
-    crate::taskmgr::restore_for_maintenance(dir)
-        .map_err(|_| crate::taskmgr::maintenance_error(dir))?;
-    crate::taskmgr::sweep(dir);
-    Ok(())
-}
-
-/// Brings an installed service to this executable, for the installer: it
-/// already runs elevated after replacing argus.exe, so an update asks for
-/// administrator rights once. The service stays with the account that
-/// installed it, and an enabled task manager replacement follows along and
-/// stays on. When this fails, Argus offers the service update when it starts.
-pub(crate) fn refresh() -> Result<()> {
-    if !argus_core::privilege::is_elevated() {
-        return Err(5);
-    }
-    if open(&scm(SC_MANAGER_CONNECT)?, SERVICE_QUERY_STATUS)?.is_none() {
-        return Ok(());
-    }
-    let dir = directory()?;
-    let owner = {
-        let _parent = security::protect_directory(dir.parent().ok_or(87u32)?)?;
-        let _dir = security::protect_directory(&dir)?;
-        owner(&dir)?
-    };
-    run_helper("update", &owner)
-}
-
-/// UAC belongs to this explicit settings action, never a background retry.
-pub fn manage(action: &str) -> std::result::Result<ServiceStatus, String> {
-    if !matches!(action, "install" | "update" | "start" | "uninstall") {
-        return Err(message(87));
-    }
-    if MANAGING.swap(true, Ordering::AcqRel) {
-        return Err(tr!("service.busy"));
-    }
-    struct Busy;
-    impl Drop for Busy {
-        fn drop(&mut self) {
-            MANAGING.store(false, Ordering::Release);
-        }
-    }
-    let _busy = Busy;
-    let sid = crate::util::stage(
-        "service management current account",
-        security::current_sid(),
-    )
-    .map_err(message)?;
-    if argus_core::privilege::is_elevated() {
-        crate::util::stage("service management helper", run_helper(action, &sid))
-            .map_err(message)?;
-    } else {
-        let executable = std::env::current_exe().map_err(|error| {
-            argus_core::diagnostics::warn(
-                "service helper executable",
-                argus_core::diagnostics::io(&error),
-            );
-            error.to_string()
-        })?;
-        let exe = wide(&executable.to_string_lossy());
-        let parameters = wide(&format!("{} {action} {sid}", crate::INSTALL_ARG));
-        let verb = wide("runas");
-        let working = directory()
-            .map_err(message)?
-            .parent()
-            .ok_or_else(|| message(87))?
-            .to_path_buf();
-        let working = wide(&working.to_string_lossy());
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-            lpVerb: PCWSTR(verb.as_ptr()),
-            lpFile: PCWSTR(exe.as_ptr()),
-            lpParameters: PCWSTR(parameters.as_ptr()),
-            lpDirectory: PCWSTR(working.as_ptr()),
-            nShow: SW_HIDE.0,
-            ..Default::default()
-        };
-        crate::util::file_stage(
-            "service ShellExecuteExW (UAC)",
-            &executable,
-            unsafe { ShellExecuteExW(&mut info) }.map_err(win),
-        )
-        .map_err(message)?;
-        if info.hProcess == HANDLE::default() {
-            return Err(message(6));
-        }
-        let process = Handle(info.hProcess);
-        if unsafe { WaitForSingleObject(process.0, INFINITE) } != WAIT_OBJECT_0 {
-            return Err(message(6));
-        }
-        let mut exit = 0;
-        crate::util::stage(
-            "service GetExitCodeProcess",
-            unsafe { GetExitCodeProcess(process.0, &mut exit) }.map_err(win),
-        )
-        .map_err(message)?;
-        crate::diagnostics::collect("privileged service elevated operation", process.0, exit);
-        if exit != 0 {
-            return Err(message(exit));
-        }
-    }
-    status()
-}
+pub(crate) use crate::registration::flush_key;
+pub use health::{Damage, RepairAction, ServiceState, ServiceStatus, status};
+pub(crate) use health::{directory, owner, running_pid};
+#[cfg(test)]
+pub(crate) use tx::IMAGE;
+pub use uac::{ManageServiceAction, manage};
+pub(crate) use uac::{refresh, run_helper};
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+        REG_VALUE_TYPE, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW, RegSetValueExW,
+    };
+    use windows::Win32::System::Services::*;
+    use windows::core::PCWSTR;
+
+    use super::health::{
+        Finding, Health, OWNER_FILE, OwnerStore, Record, describe, examine, note_ping, record,
+    };
+    use super::scm::{ScmControl, retry_denied, runs_image_in};
+    use super::tx::{
+        ImageStore, STAGED, clean, image_name, install_or_update, prepare_task_manager_update,
+        unregister,
+    };
+    use super::uac::LOCK_FILE;
     use super::*;
-    use crate::util::INCOMPATIBLE;
+    use crate::registration::{RegKey, StoppedFailure, is_registered, marked_for_deletion, scm};
+    use crate::security;
+    use crate::util::{
+        DAMAGED, Handle, INCOMPATIBLE, OTHER_OWNER, Result, START_DENIED, ServiceIssue,
+        TASK_MANAGER_ACTIVE, TASK_MANAGER_CONFLICT, UNSAFE_PATH, issue, wide,
+    };
+
+    #[test]
+    fn a_refused_start_is_asked_again_until_it_goes_through_or_time_is_up() {
+        // Refused twice, then started: two pauses, no error.
+        let mut answers = vec![Ok(()), Err(5), Err(5)];
+        let mut pauses = 0;
+        assert_eq!(
+            retry_denied(16, || pauses += 1, || answers.pop().unwrap()),
+            Ok(())
+        );
+        assert_eq!(pauses, 2);
+        // Refused every time: as many tries as allowed, then START_DENIED.
+        let (mut tries, mut pauses) = (0, 0);
+        assert_eq!(
+            retry_denied(
+                4,
+                || pauses += 1,
+                || {
+                    tries += 1;
+                    Err(5)
+                }
+            ),
+            Err(START_DENIED)
+        );
+        assert_eq!((tries, pauses), (4, 3));
+        // Any other failure ends it at once.
+        let mut tries = 0;
+        assert_eq!(
+            retry_denied(
+                16,
+                || panic!("no pause"),
+                || {
+                    tries += 1;
+                    Err(1058)
+                }
+            ),
+            Err(1058)
+        );
+        assert_eq!(tries, 1);
+    }
 
     #[test]
     fn stopped_state_logs_changes_and_rearms_after_recovery_or_removal() {
         let mut observed = StoppedFailure::default();
+        let newly_registered = SERVICE_STATUS_PROCESS {
+            dwCurrentState: SERVICE_STOPPED,
+            dwWin32ExitCode: 1077,
+            ..Default::default()
+        };
+        assert_eq!(observed.observe(Some(&newly_registered)), None);
         let mut failed = SERVICE_STATUS_PROCESS {
             dwCurrentState: SERVICE_STOPPED,
             dwWin32ExitCode: 232,
@@ -808,14 +121,10 @@ mod tests {
 
     fn pinged(ping: Result<crate::Reply>) -> ServiceStatus {
         let mut status = ServiceStatus {
-            state: "running",
             authorized: true,
-            version: None,
-            error: None,
-            incompatible: false,
-            error_code: None,
+            ..ServiceStatus::new(ServiceState::Running)
         };
-        note_ping(&mut status, ping);
+        note_ping(&mut status, None, ping);
         status
     }
 
@@ -825,6 +134,7 @@ mod tests {
             version: "0.2.0".into(),
             protocol: crate::PROTOCOL,
             diagnostics: None,
+            sensor_driver_version: None,
         }));
         assert_eq!(connected.version.as_deref(), Some("0.2.0"));
         assert!(connected.error.is_none() && !connected.incompatible);
@@ -833,7 +143,7 @@ mod tests {
         for ping in [Err(INCOMPATIBLE), Ok(crate::Reply::Done)] {
             let status = pinged(ping);
             assert!(status.incompatible);
-            assert_eq!(status.error, Some(message(INCOMPATIBLE)));
+            assert_eq!(status.error, Some(ServiceIssue::Incompatible));
             assert!(status.version.is_none());
         }
 
@@ -841,7 +151,1425 @@ mod tests {
         for code in [109, 1460] {
             let status = pinged(Err(code));
             assert!(!status.incompatible);
-            assert_eq!(status.error, Some(message(code)));
+            assert_eq!(status.error, Some(issue(code, None)));
         }
+    }
+
+    const ACCOUNT: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
+    const OTHER: &str = "S-1-5-21-1004336348-1177238915-682003330-1002";
+
+    /// A folder of the test's own, with the service folder (not made yet)
+    /// inside it, as Program Files holds the real one.
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new() -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("argus-install-{}", crate::taskmgr::id().unwrap()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+        fn dir(&self) -> PathBuf {
+            self.0.join("Argus Privileged")
+        }
+        fn image(&self) -> PathBuf {
+            self.dir().join(IMAGE)
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The path checks without the owner and permission rules, which a
+    /// test's own folder cannot meet: what is absent is absent all the same.
+    fn pinned(path: &Path) -> Result<Handle> {
+        use std::os::windows::io::IntoRawHandle;
+        OpenOptions::new()
+            .access_mode(0x80)
+            .share_mode(3)
+            .custom_flags(0x0220_0000)
+            .open(path)
+            .map(|file| Handle(HANDLE(file.into_raw_handle())))
+            .map_err(crate::util::io)
+    }
+
+    fn damaged(damage: Damage, code: u32, owner: Option<&str>) -> Health {
+        Health::Damaged(Finding {
+            damage,
+            code,
+            owner: owner.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn a_registered_service_is_examined_for_its_folder_record_and_image() {
+        let folder = Folder::new();
+        let (dir, image) = (folder.dir(), folder.image());
+        let health = || examine(&dir, &image, &pinned).1;
+
+        // The whole folder is gone.
+        assert_eq!(health(), damaged(Damage::Directory, 2, None));
+        assert!(examine(&dir, &image, &pinned).0.is_none());
+
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(health(), damaged(Damage::OwnerAndImage, 2, None));
+        assert!(examine(&dir, &image, &pinned).0.is_some());
+
+        // The image without the record, whose loss is what is reported.
+        fs::write(&image, b"image").unwrap();
+        assert_eq!(health(), damaged(Damage::Owner, 2, None));
+
+        // A record that is there but names no account is as good as none.
+        let record_path = dir.join(OWNER_FILE);
+        for unusable in [
+            String::new(),
+            "S-1-1-0".into(),
+            "not a sid".into(),
+            format!("{ACCOUNT}\n"),
+            "S".repeat(185),
+        ] {
+            fs::write(&record_path, unusable).unwrap();
+            let Health::Damaged(finding) = health() else {
+                panic!("an unusable record passed");
+            };
+            assert_eq!((finding.damage, finding.owner), (Damage::Owner, None));
+            assert!(!matches!(finding.code, 0 | 2 | 3));
+        }
+
+        fs::write(&record_path, ACCOUNT).unwrap();
+        assert_eq!(health(), Health::Whole(ACCOUNT.into()));
+
+        // The record without the image still says whose the service is.
+        fs::remove_file(&image).unwrap();
+        assert_eq!(health(), damaged(Damage::Image, 2, Some(ACCOUNT)));
+    }
+
+    #[test]
+    fn what_cannot_be_trusted_is_not_reported_as_damage() {
+        let folder = Folder::new();
+        let (dir, image) = (folder.dir(), folder.image());
+        fs::create_dir(&dir).unwrap();
+        fs::write(&image, b"image").unwrap();
+        fs::write(dir.join(OWNER_FILE), ACCOUNT).unwrap();
+
+        let dir_check = |path: &Path| security::protect_present(path, &dir);
+        // The service's own check refuses a folder an account can write to.
+        assert!(matches!(
+            examine(&dir, &image, &dir_check).1,
+            Health::Unsafe(code) if crate::util::is_unsafe_path(code)
+        ));
+        assert!(matches!(
+            record(&dir, &dir_check),
+            Record::Unsafe(code) if crate::util::is_unsafe_path(code)
+        ));
+        // So does one that refuses only the folder, or only the record.
+        for refused in [dir.clone(), dir.join(OWNER_FILE)] {
+            let pin = |path: &Path| {
+                if path == refused {
+                    Err(UNSAFE_PATH)
+                } else {
+                    pinned(path)
+                }
+            };
+            assert_eq!(examine(&dir, &image, &pin).1, Health::Unsafe(UNSAFE_PATH));
+        }
+        // Any other failure to open the record is not its absence either.
+        let pin = |path: &Path| {
+            if path.ends_with(OWNER_FILE) {
+                Err(5)
+            } else {
+                pinned(path)
+            }
+        };
+        assert_eq!(examine(&dir, &image, &pin).1, Health::Unsafe(5));
+        assert_eq!(record(&dir, &pin), Record::Unsafe(5));
+        assert_eq!(record(&dir, &pinned), Record::Account(ACCOUNT.into()));
+    }
+
+    #[test]
+    fn an_orphan_is_stopped_only_when_it_runs_the_service_executable_there() {
+        use std::os::windows::process::CommandExt;
+        let folder = Folder::new();
+        let dir = folder.dir();
+        fs::create_dir(&dir).unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        // A console program that waits, under the names an orphan may run.
+        let spawn = |name: &str| {
+            let path = dir.join(name);
+            fs::copy(system.join("PING.EXE"), &path).unwrap();
+            std::process::Command::new(&path)
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap()
+        };
+        let mut children = Vec::new();
+        for (name, ours) in [
+            (IMAGE, true),
+            ("argus-service-1234-5678.exe", true),
+            ("argus-service.old.exe", true),
+            ("argus.exe", false),
+        ] {
+            let child = spawn(name);
+            assert_eq!(runs_image_in(child.id(), &dir), ours, "{name}");
+            children.push(child);
+        }
+        // The same executable elsewhere is not this folder's.
+        assert!(!runs_image_in(children[0].id(), &folder.0));
+        // Nor is no process, as a stopped service reports, or one that is gone.
+        assert!(!runs_image_in(0, &dir));
+        let ours = children[0].id();
+        for mut child in children {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(!runs_image_in(ours, &dir));
+    }
+
+    #[test]
+    #[ignore = "read-only: needs this build's service installed for this account and running"]
+    fn the_installed_service_is_examined_in_its_protected_folder() {
+        let manager = scm(SC_MANAGER_CONNECT).unwrap();
+        let service =
+            crate::registration::open(&manager, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)
+                .unwrap()
+                .expect("the service is installed");
+        let dir = directory().unwrap();
+        let image = super::scm::binary(&service, &dir).unwrap();
+        let account = security::current_sid().unwrap();
+        let check = |path: &Path| security::protect_present(path, &dir);
+
+        assert!(is_registered());
+        let (pins, health) = examine(&dir, &image, &check);
+        assert!(pins.is_some());
+        assert_eq!(health, Health::Whole(account.clone()));
+        let status = super::health::inspect().unwrap();
+        assert_eq!(
+            (status.state, status.authorized),
+            (ServiceState::Running, true)
+        );
+        assert!(status.damage.is_none() && status.repair.is_none() && !status.other_owner());
+        assert!(running_pid().unwrap().is_some());
+
+        // What damage reads as there, with nothing touched: an image and a
+        // folder that do not exist beside the real ones.
+        let absent = dir.join("argus-service-0-0.exe");
+        assert_eq!(
+            examine(&dir, &absent, &check).1,
+            damaged(Damage::Image, 2, Some(&account))
+        );
+        let absent = dir.with_file_name(format!("Argus {}", crate::taskmgr::id().unwrap()));
+        assert_eq!(
+            examine(&absent, &absent.join("argus-service-0-0.exe"), &check).1,
+            damaged(Damage::Directory, 2, None)
+        );
+    }
+
+    fn stopped(exit: u32) -> SERVICE_STATUS_PROCESS {
+        SERVICE_STATUS_PROCESS {
+            dwCurrentState: SERVICE_STOPPED,
+            dwWin32ExitCode: exit,
+            ..Default::default()
+        }
+    }
+
+    fn unreached(_: u32) -> Result<crate::Reply> {
+        panic!("only a whole installation of this account is asked")
+    }
+
+    #[test]
+    fn a_damaged_installation_is_a_status_with_its_code_and_what_can_be_done() {
+        // The record is gone: nothing says whose the service is, so bringing
+        // it back authorizes anew, which the interface confirms as it does
+        // an installation.
+        for damage in [Damage::Owner, Damage::OwnerAndImage, Damage::Directory] {
+            let status = describe(
+                damaged(damage, 2, None),
+                &stopped(2),
+                ACCOUNT,
+                None,
+                unreached,
+            );
+            assert_eq!(status.state, ServiceState::Broken);
+            assert_eq!(status.damage, Some(damage));
+            assert_eq!(status.repair, Some(RepairAction::Repair));
+            assert_eq!(
+                status.error,
+                Some(ServiceIssue::Damaged {
+                    damage,
+                    other_owner: false,
+                    code: Some(2),
+                })
+            );
+            assert!(!status.authorized && !status.other_owner());
+        }
+
+        // The image is gone, the record names this account: an update is the repair.
+        let status = describe(
+            damaged(Damage::Image, 2, Some(ACCOUNT)),
+            &stopped(2),
+            ACCOUNT,
+            None,
+            unreached,
+        );
+        assert_eq!(
+            (status.state, status.repair),
+            (ServiceState::Broken, Some(RepairAction::Update))
+        );
+        assert!(status.authorized && !status.other_owner());
+        assert_eq!(
+            status.error,
+            Some(ServiceIssue::Damaged {
+                damage: Damage::Image,
+                other_owner: false,
+                code: Some(2),
+            })
+        );
+
+        // Another account's: only removing is left, and the status says whose it is.
+        let status = describe(
+            damaged(Damage::Image, 3, Some(OTHER)),
+            &stopped(2),
+            ACCOUNT,
+            None,
+            unreached,
+        );
+        assert_eq!((status.state, status.repair), (ServiceState::Broken, None));
+        assert!(!status.authorized && status.other_owner());
+        assert_eq!(
+            status.error,
+            Some(ServiceIssue::Damaged {
+                damage: Damage::Image,
+                other_owner: true,
+                code: Some(3),
+            })
+        );
+
+        // Whatever the SCM reports of it, a damaged service is not connected to.
+        let running = SERVICE_STATUS_PROCESS {
+            dwCurrentState: SERVICE_RUNNING,
+            dwProcessId: 4242,
+            ..Default::default()
+        };
+        let status = describe(
+            damaged(Damage::Owner, 2, None),
+            &running,
+            ACCOUNT,
+            None,
+            unreached,
+        );
+        assert_eq!(status.state, ServiceState::Broken);
+
+        let value = serde_json::to_value(describe(
+            damaged(Damage::OwnerAndImage, 2, None),
+            &stopped(2),
+            ACCOUNT,
+            None,
+            unreached,
+        ))
+        .unwrap();
+        assert_eq!(value["state"], "broken");
+        assert_eq!(value["damage"], "ownerAndImage");
+        assert_eq!(value["repair"], "repair");
+        assert!(value.get("otherOwner").is_none() && value.get("errorCode").is_none());
+    }
+
+    #[test]
+    fn a_whole_installation_keeps_its_states() {
+        let status = describe(
+            Health::Whole(ACCOUNT.into()),
+            &stopped(1077),
+            ACCOUNT,
+            None,
+            unreached,
+        );
+        assert_eq!(
+            (status.state, status.authorized),
+            (ServiceState::Stopped, true)
+        );
+        assert!(status.error.is_none() && status.damage.is_none() && status.repair.is_none());
+
+        let status = describe(
+            Health::Whole(ACCOUNT.into()),
+            &stopped(2),
+            ACCOUNT,
+            None,
+            unreached,
+        );
+        assert_eq!(status.error, Some(issue(2, None)));
+
+        let status = describe(
+            Health::Whole(OTHER.into()),
+            &stopped(0),
+            ACCOUNT,
+            None,
+            unreached,
+        );
+        assert_eq!(status.error, Some(ServiceIssue::OtherOwner));
+        assert!(!status.authorized && status.other_owner());
+
+        let running = SERVICE_STATUS_PROCESS {
+            dwCurrentState: SERVICE_RUNNING,
+            dwProcessId: 4242,
+            ..Default::default()
+        };
+        let status = describe(
+            Health::Whole(ACCOUNT.into()),
+            &running,
+            ACCOUNT,
+            None,
+            |pid| {
+                assert_eq!(pid, 4242);
+                Ok(crate::Reply::Pong {
+                    version: "0.5.0".into(),
+                    protocol: crate::PROTOCOL,
+                    diagnostics: None,
+                    sensor_driver_version: None,
+                })
+            },
+        );
+        assert_eq!(status.state, ServiceState::Running);
+        assert_eq!(status.version.as_deref(), Some("0.5.0"));
+
+        // An unsafe folder stays what it was: unavailable, with the cause.
+        let status = describe(
+            Health::Unsafe(UNSAFE_PATH),
+            &running,
+            ACCOUNT,
+            None,
+            unreached,
+        );
+        assert_eq!(status.state, ServiceState::Unavailable);
+        assert_eq!(
+            status.error,
+            Some(ServiceIssue::UnsafePath {
+                reason: None,
+                item: None,
+                path: None,
+                code: Some(UNSAFE_PATH),
+            })
+        );
+        assert!(status.damage.is_none() && status.repair.is_none());
+    }
+
+    #[test]
+    fn only_copies_of_the_service_executable_are_swept() {
+        for name in [
+            "argus-service.exe",
+            "Argus-Service.EXE",
+            "argus-service.new.exe",
+            "argus-service.old.exe",
+            "argus-service.old-2.exe",
+            "argus-service-4242-1.exe",
+            "argus-service-1-18446744073709551615.exe",
+        ] {
+            assert!(image_name(name), "{name}");
+        }
+        for name in [
+            "argus-service.exe.bak",
+            "argus-service.new",
+            "argus-service.old-0.exe",
+            "argus-service-.exe",
+            "argus-service--1.exe",
+            "argus-service-1-.exe",
+            "argus-service-1.exe",
+            "argus-service-1-2-3.exe",
+            "argus-service-a-1.exe",
+            "argus-service-1-2.exe.bak",
+            "argus-service-1-2.dll",
+            "argus-taskmgr-launcher.exe",
+            "argus-taskmgr-ui-01234567-89ab-cdef-0123-456789abcdef.exe",
+            "owner.sid",
+            "install.lock",
+            "",
+        ] {
+            assert!(!image_name(name), "{name}");
+        }
+    }
+
+    /// A scratch key under HKCU, removed with its values.
+    struct ScratchKey(String);
+    impl ScratchKey {
+        fn new() -> Self {
+            let path = format!(r"Software\ArgusTest-{}", crate::taskmgr::id().unwrap());
+            let mut key = HKEY::default();
+            let code = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(wide(&path).as_ptr()),
+                    None,
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut key,
+                    None,
+                )
+            };
+            assert_eq!(code.0, 0);
+            drop(RegKey(key));
+            Self(path)
+        }
+        fn set(&self, kind: REG_VALUE_TYPE, bytes: &[u8]) {
+            let mut key = HKEY::default();
+            let code = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(wide(&self.0).as_ptr()),
+                    None,
+                    KEY_SET_VALUE,
+                    &mut key,
+                )
+            };
+            assert_eq!(code.0, 0);
+            let key = RegKey(key);
+            let code = unsafe {
+                RegSetValueExW(
+                    key.0,
+                    windows::core::w!("DeleteFlag"),
+                    None,
+                    kind,
+                    Some(bytes),
+                )
+            };
+            assert_eq!(code.0, 0);
+        }
+    }
+    impl Drop for ScratchKey {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(wide(&self.0).as_ptr()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_registration_marked_for_deletion_is_told_by_its_flag() {
+        let key = ScratchKey::new();
+        let marked = || marked_for_deletion(HKEY_CURRENT_USER, &key.0);
+        assert!(!marked());
+        key.set(REG_DWORD, &1u32.to_le_bytes());
+        assert!(marked());
+        key.set(REG_DWORD, &0u32.to_le_bytes());
+        assert!(!marked());
+        // Only the SCM's own value counts, not something else of that name.
+        key.set(REG_SZ, &[b'1', 0, 0, 0]);
+        assert!(!marked());
+        key.set(REG_DWORD, &[1]);
+        assert!(!marked());
+        assert!(!marked_for_deletion(
+            HKEY_CURRENT_USER,
+            &format!(r"{}\missing", key.0)
+        ));
+    }
+
+    #[test]
+    fn a_registry_key_is_flushed_through_a_query_handle() {
+        let key = ScratchKey::new();
+        key.set(REG_DWORD, &1u32.to_le_bytes());
+        assert_eq!(flush_key(HKEY_CURRENT_USER, &key.0), Ok(()));
+        assert_eq!(
+            flush_key(HKEY_CURRENT_USER, &format!(r"{}\missing", key.0)),
+            Err(2)
+        );
+    }
+
+    /// The registration and the folder in memory. Every change of a file or
+    /// of the registration is checked against what a crash at that moment
+    /// would leave.
+    struct World {
+        /// The image the registration names, as the SCM holds it.
+        scm: Option<PathBuf>,
+        /// Every registration the disk may hold: the SCM's since the last
+        /// flush, any of which a crash can bring back.
+        disk: Vec<Option<PathBuf>>,
+        /// The folder's files, and which build each holds: "new" is this one.
+        files: std::collections::BTreeMap<PathBuf, &'static str>,
+        /// Registered images that were gone before anything here ran: damage
+        /// an update repairs, not one it caused.
+        lost: Vec<PathBuf>,
+        record: Record,
+        running: bool,
+        /// Which build the running process loaded, if one runs: the image the
+        /// name held when it started, which a replacement can change under it.
+        running_build: Option<&'static str>,
+        /// Whether the SCM runs a failure recovery restart as the service
+        /// stops, which starts whatever the registration names at that moment.
+        queued_restart: bool,
+        /// The build that restart started.
+        restarted: Option<&'static str>,
+        /// A handle of another program keeps a deleted registration.
+        held: bool,
+        /// Whether the SCM holds failure actions: Some(true) after they are
+        /// written, Some(false) after they are cleared, None when untouched.
+        failure_actions: Option<bool>,
+        /// `failure_actions` at each start: what a start that fails is
+        /// measured against.
+        started_with: Vec<Option<bool>>,
+        /// Whether the SCM refuses to remove the failure actions.
+        policy_refused: bool,
+        /// The calls that fail: the nth of a step, counted from one.
+        refused: Vec<(&'static str, usize)>,
+        calls: std::collections::HashMap<&'static str, usize>,
+        steps: Vec<String>,
+    }
+
+    const REFUSED: u32 = 0x00c0_ffee;
+    /// Where `swap` keeps the image it replaces, unless something holds it.
+    const BACKUP: &str = "argus-service.old.exe";
+
+    impl World {
+        /// A service registered with `image`, for `ACCOUNT`.
+        fn installed(image: &str, present: bool) -> Self {
+            let image = PathBuf::from(image);
+            Self {
+                files: present
+                    .then(|| (image.clone(), "old"))
+                    .into_iter()
+                    .collect(),
+                lost: (!present).then(|| image.clone()).into_iter().collect(),
+                record: Record::Account(ACCOUNT.into()),
+                ..Self::new(Some(image))
+            }
+        }
+
+        fn new(scm: Option<PathBuf>) -> Self {
+            Self {
+                disk: vec![scm.clone()],
+                scm,
+                files: Default::default(),
+                lost: Vec::new(),
+                record: Record::Unusable(2),
+                running: false,
+                running_build: None,
+                queued_restart: false,
+                restarted: None,
+                held: false,
+                failure_actions: None,
+                started_with: Vec::new(),
+                policy_refused: false,
+                refused: Vec::new(),
+                calls: Default::default(),
+                steps: Vec::new(),
+            }
+        }
+
+        fn refusing(mut self, step: &'static str, nth: usize) -> Self {
+            self.refused.push((step, nth));
+            self
+        }
+
+        /// The SCM refuses to remove the failure actions.
+        fn refusing_policy_clear(mut self) -> Self {
+            self.policy_refused = true;
+            self
+        }
+
+        /// The SCM runs a restart it had queued for a failure before the
+        /// update, as the service stops.
+        fn restarting_on_stop(mut self) -> Self {
+            self.queued_restart = true;
+            self
+        }
+
+        fn step(&mut self, name: &'static str, on: &[&Path]) -> Result<()> {
+            self.steps.push(
+                std::iter::once(name.to_owned())
+                    .chain(on.iter().map(|path| path.display().to_string()))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            let nth = self.calls.entry(name).or_default();
+            *nth += 1;
+            if self.refused.contains(&(name, *nth)) {
+                return Err(REFUSED);
+            }
+            Ok(())
+        }
+
+        fn register(&mut self, image: Option<PathBuf>) {
+            self.scm = image.clone();
+            self.disk.push(image);
+            self.survives_a_crash();
+        }
+
+        /// After a crash now, Windows starts with one of `disk`: each of them
+        /// must name a file that is there.
+        fn survives_a_crash(&self) {
+            for image in self.disk.iter().flatten() {
+                assert!(
+                    self.files.contains_key(image) || self.lost.contains(image),
+                    "a crash after {:?} can bring back a registration of the missing {}",
+                    self.steps.last(),
+                    image.display()
+                );
+            }
+        }
+
+        fn put(&mut self, path: &Path, build: &'static str) {
+            self.files.insert(path.into(), build);
+            self.lost.retain(|lost| lost != path);
+        }
+
+        fn files(&self) -> Vec<&str> {
+            self.files.keys().filter_map(|file| file.to_str()).collect()
+        }
+
+        /// Which build the registered image holds.
+        fn build(&self) -> Option<&'static str> {
+            self.files.get(self.scm.as_ref()?).copied()
+        }
+
+        fn steps(&self) -> Vec<&str> {
+            self.steps.iter().map(String::as_str).collect()
+        }
+    }
+
+    impl ScmControl for World {
+        fn registered(&mut self) -> Result<Option<PathBuf>> {
+            self.step("registered", &[])?;
+            Ok(self.scm.clone())
+        }
+        fn running(&mut self) -> Result<bool> {
+            Ok(self.running)
+        }
+        fn stop(&mut self) -> Result<()> {
+            self.step("stop", &[])?;
+            self.running = false;
+            self.running_build = None;
+            // A restart queued for an earlier failure runs at its delay, after
+            // the stop as easily as before it, and starts what the
+            // registration names at that moment.
+            if std::mem::take(&mut self.queued_restart) {
+                let build = self.build();
+                self.restarted = build;
+                self.running = build.is_some();
+                self.running_build = build;
+            }
+            Ok(())
+        }
+        fn start(&mut self) -> Result<()> {
+            self.started_with.push(self.failure_actions);
+            self.step("start", &[])?;
+            // A service already running is as started, whatever it loaded.
+            if self.running {
+                return Ok(());
+            }
+            // An image that is not there cannot start.
+            match &self.scm {
+                Some(image) if self.files.contains_key(image) => {
+                    self.running = true;
+                    self.running_build = self.build();
+                    Ok(())
+                }
+                Some(_) => Err(2),
+                None => Err(1060),
+            }
+        }
+        fn create(&mut self, image: &Path) -> Result<()> {
+            self.step("create", &[image])?;
+            self.register(Some(image.into()));
+            Ok(())
+        }
+        fn point(&mut self, image: &Path) -> Result<()> {
+            self.step("point", &[image])?;
+            self.register(Some(image.into()));
+            Ok(())
+        }
+        fn set_failure_actions(&mut self) {
+            // They live in the SCM, which the world does not model beyond
+            // whether they are there: nothing on disk changes and no later
+            // step depends on it.
+            self.failure_actions = Some(true);
+        }
+        fn clear_failure_actions(&mut self) -> Result<()> {
+            if self.policy_refused {
+                return Err(REFUSED);
+            }
+            self.failure_actions = Some(false);
+            Ok(())
+        }
+        fn delete(&mut self) -> Result<()> {
+            self.step("delete", &[])?;
+            // On disk a deletion, or the mark that keeps the service from
+            // ever starting again: no registration either way.
+            self.disk.push(None);
+            if !self.held {
+                self.scm = None;
+            }
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<()> {
+            self.step("flush", &[])?;
+            self.disk = vec![if self.held { None } else { self.scm.clone() }];
+            Ok(())
+        }
+    }
+
+    impl ImageStore for World {
+        fn path(&self, name: &str) -> PathBuf {
+            PathBuf::from(name)
+        }
+        fn write(&mut self, path: &Path) -> Result<()> {
+            self.step("write", &[path])?;
+            self.put(path, "new");
+            self.survives_a_crash();
+            Ok(())
+        }
+        fn backup(&mut self, image: &Path) -> Result<PathBuf> {
+            let to = PathBuf::from(BACKUP);
+            self.step("link", &[image, &to])?;
+            let build = *self.files.get(image).ok_or(2u32)?;
+            self.put(&to, build);
+            Ok(to)
+        }
+        fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+            self.step("rename", &[from, to])?;
+            let build = self.files.remove(from).ok_or(2u32)?;
+            self.put(to, build);
+            self.survives_a_crash();
+            Ok(())
+        }
+        fn present(&mut self, image: &Path) -> bool {
+            self.files.contains_key(image)
+        }
+        fn images(&mut self) -> Vec<PathBuf> {
+            self.files.keys().cloned().collect()
+        }
+        fn remove(&mut self, image: &Path) -> Result<()> {
+            self.step("remove", &[image])?;
+            self.files.remove(image);
+            self.survives_a_crash();
+            Ok(())
+        }
+    }
+
+    impl OwnerStore for World {
+        fn record(&mut self) -> Record {
+            self.record.clone()
+        }
+        fn authorize(&mut self, sid: &str) -> Result<()> {
+            self.step("authorize", &[])?;
+            self.record = Record::Account(sid.into());
+            Ok(())
+        }
+        fn forget(&mut self) -> Result<()> {
+            self.step("forget", &[])?;
+            self.record = Record::Unusable(2);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_update_from_an_earlier_version_moves_to_the_fixed_image() {
+        let mut world = World::installed("old.exe", true);
+        world.files.insert("left.exe".into(), "old");
+        world.running = true;
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        assert_eq!(
+            world.steps(),
+            [
+                "registered",
+                "write argus-service.new.exe",
+                "rename argus-service.new.exe argus-service.exe",
+                "point argus-service.exe",
+                "stop",
+                "start",
+                "registered",
+                "flush",
+                "remove left.exe",
+                "remove old.exe",
+            ]
+        );
+        assert_eq!(world.files(), [IMAGE]);
+        assert_eq!(world.scm.as_deref(), Some(Path::new(IMAGE)));
+        assert_eq!(world.build(), Some("new"));
+        assert!(world.running);
+        assert_eq!(world.record, Record::Account(ACCOUNT.into()));
+    }
+
+    #[test]
+    fn a_restart_the_scm_runs_as_the_service_stops_gets_the_new_image() {
+        let mut world = World::installed("old.exe", true).restarting_on_stop();
+        world.running = true;
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        // The registration names the new image before anything stops, so the
+        // restart that runs in between starts that one: a start finding the
+        // service running has to be able to take it for its own.
+        assert_eq!(world.restarted, Some("new"));
+        assert_eq!(world.build(), Some("new"));
+        assert!(world.running);
+    }
+
+    #[test]
+    fn an_update_replaces_the_fixed_image_where_the_registration_names_it() {
+        let mut world = World::installed(IMAGE, true);
+        world.running = true;
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        assert_eq!(
+            world.steps(),
+            [
+                "registered",
+                "write argus-service.new.exe",
+                "stop",
+                "link argus-service.exe argus-service.old.exe",
+                "rename argus-service.new.exe argus-service.exe",
+                "stop",
+                "start",
+                "registered",
+                "flush",
+                "remove argus-service.old.exe",
+            ]
+        );
+        assert_eq!(world.files(), [IMAGE]);
+        assert_eq!(world.build(), Some("new"));
+        assert_eq!(world.running_build, Some("new"));
+        assert!(world.running);
+        assert_eq!(world.failure_actions, Some(true));
+        // The registration never changed.
+        assert_eq!(world.disk, vec![Some(PathBuf::from(IMAGE))]);
+
+        // A service that was stopped is started by its update, as before,
+        // without failure actions until it has started.
+        let mut world = World::installed(IMAGE, true);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        assert!(world.running);
+        assert_eq!(world.started_with, [Some(false)]);
+        assert_eq!(world.failure_actions, Some(true));
+    }
+
+    #[test]
+    fn a_restart_the_scm_runs_after_the_stop_does_not_leave_the_old_image_running() {
+        let mut world = World::installed(IMAGE, true).restarting_on_stop();
+        world.running = true;
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        // The restart ran the image the name held then, and the replacement
+        // takes that name from under it: the process goes on running what it
+        // loaded. An update taking the service as started would report the new
+        // image while that one runs, so it is stopped before the start.
+        assert_eq!(world.restarted, Some("old"));
+        assert_eq!(world.running_build, Some("new"));
+        assert!(world.running);
+    }
+
+    #[test]
+    fn a_fixed_image_that_does_not_start_gives_way_to_the_one_before() {
+        let mut world = World::installed(IMAGE, true).refusing("start", 1);
+        world.running = true;
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(
+            world.steps(),
+            [
+                "registered",
+                "write argus-service.new.exe",
+                "stop",
+                "link argus-service.exe argus-service.old.exe",
+                "rename argus-service.new.exe argus-service.exe",
+                "stop",
+                "start",
+                "stop",
+                "rename argus-service.old.exe argus-service.exe",
+                "start",
+                "registered",
+                "flush",
+            ]
+        );
+        assert_eq!(world.files(), [IMAGE]);
+        assert_eq!(world.build(), Some("old"));
+        assert!(world.running);
+        assert_eq!(world.failure_actions, Some(true));
+
+        // Stopped before: stopped after. The replacement failed with no
+        // failure actions, so none queued a restart of the image put back,
+        // and the registration has them again.
+        let mut world = World::installed(IMAGE, true).refusing("start", 1);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!((world.build(), world.running), (Some("old"), false));
+        assert_eq!(world.started_with, [Some(false)]);
+        assert_eq!(world.failure_actions, Some(true));
+
+        // The image could not be kept aside, or not be replaced: it is as
+        // it was, and runs again.
+        for (step, nth) in [("link", 1), ("rename", 1)] {
+            let mut world = World::installed(IMAGE, true).refusing(step, nth);
+            world.running = true;
+            assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+            assert_eq!(world.files(), [IMAGE], "{step}");
+            assert_eq!(world.build(), Some("old"), "{step}");
+            assert!(world.running, "{step}");
+        }
+
+        // Going back failed too: the new image stays registered and there.
+        let mut world = World::installed(IMAGE, true)
+            .refusing("start", 1)
+            .refusing("rename", 2);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(world.files(), [IMAGE]);
+        assert_eq!(world.build(), Some("new"));
+
+        // The service does not stop: nothing changed but the copy, which goes.
+        let mut world = World::installed(IMAGE, true).refusing("stop", 1);
+        world.running = true;
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(world.files(), [IMAGE]);
+        assert_eq!(world.build(), Some("old"));
+        assert!(world.running);
+    }
+
+    #[test]
+    fn an_update_stops_when_the_failure_actions_cannot_be_removed() {
+        // A replacement that runs with the actions still in place could queue
+        // a restart of the image a rollback puts back, so the update stops
+        // before anything is replaced.
+        let mut world = World::installed(IMAGE, true).refusing_policy_clear();
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(world.files(), [IMAGE]);
+        assert_eq!(world.build(), Some("old"));
+        assert!(!world.running);
+        assert_eq!(world.failure_actions, None);
+    }
+
+    #[test]
+    fn whatever_step_fails_the_registration_names_an_image_that_is_there() {
+        let steps = [
+            "registered",
+            "write",
+            "rename",
+            "link",
+            "stop",
+            "start",
+            "point",
+            "create",
+            "delete",
+            "flush",
+            "remove",
+            "authorize",
+            "forget",
+        ];
+        let worlds: [fn() -> World; 4] = [
+            || World::installed("old.exe", true),
+            || World::installed(IMAGE, true),
+            // Registered, its image gone.
+            || World::installed("old.exe", false),
+            || World::new(None),
+        ];
+        for (index, make) in worlds.iter().enumerate() {
+            for step in steps {
+                for nth in 1..=3 {
+                    let initial = make();
+                    let mut world = make().refusing(step, nth);
+                    world.running = world.build().is_some();
+                    let result = install_or_update(&mut world, ACCOUNT);
+                    let case = format!("world {index}, {step} #{nth}: {:?}", world.steps());
+                    // `survives_a_crash` checked each step on the way. The
+                    // registered image is there, unless it was gone before.
+                    if let Some(image) = &world.scm {
+                        assert!(
+                            world.files.contains_key(image) || !initial.files.contains_key(image),
+                            "{case}"
+                        );
+                    }
+                    // Nothing but what the registration names stays behind,
+                    // unless what allows deleting (the registration read
+                    // anew and written to disk) or the deletion failed.
+                    let kept =
+                        matches!(step, "flush" | "remove") || (step, nth) == ("registered", 2);
+                    if !kept {
+                        assert!(
+                            world
+                                .files
+                                .keys()
+                                .all(|file| Some(file) == world.scm.as_ref()),
+                            "{case}"
+                        );
+                    }
+                    if result.is_ok() {
+                        assert_eq!(world.scm.as_deref(), Some(Path::new(IMAGE)), "{case}");
+                        assert_eq!(world.build(), Some("new"), "{case}");
+                        assert!(world.running, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_the_flush_an_update_deletes_nothing() {
+        let mut world = World::installed("old.exe", true).refusing("flush", 1);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        assert_eq!(world.files(), [IMAGE, "old.exe"]);
+        assert_eq!(world.scm.as_deref(), Some(Path::new(IMAGE)));
+
+        let mut world = World::installed(IMAGE, true).refusing("flush", 1);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        assert_eq!(world.files(), [IMAGE, BACKUP]);
+    }
+
+    #[test]
+    fn a_failed_update_goes_back_and_deletes_the_new_image_after_the_flush() {
+        let mut world = World::installed("old.exe", true).refusing("start", 1);
+        world.running = true;
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(
+            world.steps(),
+            [
+                "registered",
+                "write argus-service.new.exe",
+                "rename argus-service.new.exe argus-service.exe",
+                "point argus-service.exe",
+                "stop",
+                "start",
+                "point old.exe",
+                "stop",
+                "start",
+                "registered",
+                "flush",
+                "remove argus-service.exe",
+            ]
+        );
+        assert_eq!(world.files(), ["old.exe"]);
+        assert_eq!(world.scm.as_deref(), Some(Path::new("old.exe")));
+        assert!(world.running);
+
+        // The path could not even be set: the old registration stands.
+        let mut world = World::installed("old.exe", true).refusing("point", 1);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(world.files(), ["old.exe"]);
+        assert_eq!(world.scm.as_deref(), Some(Path::new("old.exe")));
+
+        // Going back failed too: the image the registration names stays.
+        let mut world = World::installed("old.exe", true)
+            .refusing("start", 1)
+            .refusing("point", 2);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(world.scm.as_deref(), Some(Path::new(IMAGE)));
+        assert!(world.files.contains_key(Path::new(IMAGE)));
+
+        // Nothing could be copied: nothing changed.
+        let mut world = World::installed("old.exe", true).refusing("write", 1);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(world.steps(), ["registered", "write argus-service.new.exe"]);
+    }
+
+    #[test]
+    fn an_update_brings_back_a_missing_image() {
+        for old in ["old.exe", IMAGE] {
+            let mut world = World::installed(old, false);
+            assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()), "{old}");
+            assert_eq!(world.files(), [IMAGE], "{old}");
+            assert_eq!(world.build(), Some("new"), "{old}");
+            assert!(world.running, "{old}");
+        }
+
+        // The new image does not start: there is no old one to go back to,
+        // so the registration keeps naming a file that exists.
+        let mut world = World::installed("old.exe", false).refusing("start", 1);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(world.files(), [IMAGE]);
+        assert_eq!(world.scm.as_deref(), Some(Path::new(IMAGE)));
+
+        // The new path could not be set: as damaged as before, without the copy.
+        let mut world = World::installed("old.exe", false).refusing("point", 1);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert!(world.files.is_empty());
+        assert_eq!(world.scm.as_deref(), Some(Path::new("old.exe")));
+    }
+
+    #[test]
+    fn a_registered_service_is_never_given_to_another_account_or_to_none() {
+        for (record, error) in [
+            (Record::Account(OTHER.into()), OTHER_OWNER),
+            (Record::Unusable(2), DAMAGED),
+            (Record::Unusable(87), DAMAGED),
+            (Record::Unsafe(UNSAFE_PATH), UNSAFE_PATH),
+        ] {
+            let mut world = World::installed("old.exe", true);
+            world.record = record.clone();
+            assert_eq!(install_or_update(&mut world, ACCOUNT), Err(error));
+            assert_eq!(world.steps(), ["registered"]);
+            assert_eq!(world.record, record);
+        }
+        // Nor does an installation read a record it cannot trust.
+        let mut world = World::new(None);
+        world.record = Record::Unsafe(UNSAFE_PATH);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(UNSAFE_PATH));
+        assert_eq!(world.steps(), ["registered"]);
+    }
+
+    #[test]
+    fn an_installation_writes_the_record_and_clears_what_a_cut_short_one_left() {
+        let mut world = World::new(None);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        assert_eq!(
+            world.steps(),
+            [
+                "registered",
+                "write argus-service.new.exe",
+                "rename argus-service.new.exe argus-service.exe",
+                "authorize",
+                "create argus-service.exe",
+                "start",
+                "registered",
+                "flush",
+            ]
+        );
+        assert_eq!(world.record, Record::Account(ACCOUNT.into()));
+        assert_eq!(world.files(), [IMAGE]);
+
+        // A removal cut short left another account's record and images:
+        // without a service they authorize and start nothing.
+        let mut world = World::new(None);
+        world.record = Record::Account(OTHER.into());
+        world.files.insert("left.exe".into(), "old");
+        world.files.insert(IMAGE.into(), "old");
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        assert_eq!(world.record, Record::Account(ACCOUNT.into()));
+        assert_eq!(world.files(), [IMAGE]);
+        assert_eq!(world.build(), Some("new"));
+
+        // This account's own record is kept as it is.
+        let mut world = World::new(None);
+        world.record = Record::Account(ACCOUNT.into());
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        assert!(!world.steps().contains(&"authorize"));
+    }
+
+    #[test]
+    fn a_failed_installation_leaves_neither_registration_nor_files() {
+        let mut world = World::new(None).refusing("start", 1);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(
+            world.steps(),
+            [
+                "registered",
+                "write argus-service.new.exe",
+                "rename argus-service.new.exe argus-service.exe",
+                "authorize",
+                "create argus-service.exe",
+                "start",
+                "stop",
+                "delete",
+                "registered",
+                "flush",
+                "remove argus-service.exe",
+                "forget",
+            ]
+        );
+        assert!(world.scm.is_none() && world.files.is_empty());
+        assert_eq!(world.record, Record::Unusable(2));
+
+        // The service could not be registered at all.
+        let mut world = World::new(None).refusing("create", 1);
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert!(world.files.is_empty());
+        assert_eq!(world.record, Record::Unusable(2));
+
+        // Another program's handle keeps the deleted registration for now:
+        // what it names stays until it is gone.
+        let mut world = World::new(None).refusing("start", 1);
+        world.held = true;
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Err(REFUSED));
+        assert_eq!(world.files(), [IMAGE]);
+        assert_eq!(world.record, Record::Account(ACCOUNT.into()));
+    }
+
+    #[test]
+    fn a_removal_puts_the_deletion_on_disk_before_any_file_goes() {
+        let mut world = World::installed(IMAGE, true);
+        world.running = true;
+        assert_eq!(unregister(&mut world), Ok(true));
+        assert_eq!(world.steps(), ["registered", "stop", "delete", "flush"]);
+        assert_eq!(world.disk, vec![None::<PathBuf>]);
+        // Only now may the files go, which the model checks.
+        world.remove(Path::new(IMAGE)).unwrap();
+
+        // Not written out: the caller keeps the files.
+        let mut world = World::installed(IMAGE, true).refusing("flush", 1);
+        assert_eq!(unregister(&mut world), Ok(false));
+        assert_eq!(world.files(), [IMAGE]);
+
+        // A service that does not stop keeps its registration and files.
+        let mut world = World::installed(IMAGE, true).refusing("stop", 1);
+        assert_eq!(unregister(&mut world), Err(REFUSED));
+        assert_eq!(world.steps(), ["registered", "stop"]);
+        assert!(world.scm.is_some());
+
+        // Nothing registered: what an earlier removal left may still go.
+        let mut world = World::new(None);
+        assert_eq!(unregister(&mut world), Ok(true));
+        assert_eq!(world.steps(), ["registered", "flush"]);
+
+        // Kept by another program's handle: marked on disk, never to start.
+        let mut world = World::installed("old.exe", true);
+        world.held = true;
+        assert_eq!(unregister(&mut world), Ok(true));
+        world.remove(Path::new("old.exe")).unwrap();
+    }
+
+    #[test]
+    fn a_removal_after_taskmgr_restore_deletes_the_recovery_files_and_empty_directory() {
+        let folder = Folder::new();
+        let dir = folder.dir();
+        fs::create_dir(&dir).unwrap();
+        let recovery_files = [
+            "argus-taskmgr-launcher.exe",
+            "argus-taskmgr-recover.exe",
+            "taskmgr-recovery.json",
+            "taskmgr-recovery.txt",
+        ];
+        for name in recovery_files {
+            fs::write(dir.join(name), b"retired").unwrap();
+        }
+        let directory = crate::cleanup::Directory::open(&dir).unwrap().unwrap();
+        clean(&directory, true).unwrap();
+        directory.remove_empty().unwrap();
+        let remaining = recovery_files.map(|name| dir.join(name).exists());
+        assert_eq!(remaining, [false; 4], "{recovery_files:?}");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_removal_retries_a_busy_recovery_file_before_deleting_the_journal() {
+        let folder = Folder::new();
+        let dir = folder.dir();
+        fs::create_dir(&dir).unwrap();
+        for name in crate::taskmgr::RECOVERY_FILES {
+            fs::write(dir.join(name), b"retired").unwrap();
+        }
+        fs::write(dir.join("other.txt"), b"keep").unwrap();
+        let busy = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join(crate::taskmgr::RECOVER))
+            .unwrap();
+        let directory = crate::cleanup::Directory::open(&dir).unwrap().unwrap();
+        assert_eq!(clean(&directory, true), Err(32));
+        assert!(!dir.join(crate::taskmgr::LAUNCHER).exists());
+        assert!(dir.join("taskmgr-recovery.json").is_file());
+        drop(busy);
+        clean(&directory, true).unwrap();
+        clean(&directory, true).unwrap();
+        directory.remove_empty().unwrap();
+        assert_eq!(fs::read(dir.join("other.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_removal_deletes_the_record_and_every_service_executable() {
+        let folder = Folder::new();
+        let dir = folder.dir();
+        fs::create_dir(&dir).unwrap();
+        let kept = [
+            "argus-taskmgr-launcher.exe",
+            "argus-taskmgr-recover.exe",
+            "taskmgr-recovery.json",
+            "taskmgr-recovery.txt",
+            LOCK_FILE,
+        ];
+        let removed = [
+            OWNER_FILE,
+            IMAGE,
+            STAGED,
+            BACKUP,
+            "argus-service-4242-1.exe",
+            "argus-service-4242-2.exe",
+        ];
+        for name in kept.iter().chain(&removed) {
+            fs::write(dir.join(name), b"file").unwrap();
+        }
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let directory = crate::cleanup::Directory::open(&dir).unwrap().unwrap();
+        // Service files can go even when the replacement still needs recovery.
+        assert_eq!(clean(&directory, false), Ok(()));
+        let mut expected = kept.map(str::to_owned).to_vec();
+        expected.sort();
+        assert_eq!(names(&dir), expected);
+        // Again, with nothing left of the service: fine.
+        assert_eq!(clean(&directory, false), Ok(()));
+
+        // What cannot be deleted is reported, after everything else went.
+        fs::write(dir.join(OWNER_FILE), ACCOUNT).unwrap();
+        fs::create_dir(dir.join("argus-service-1-1.exe")).unwrap();
+        fs::write(dir.join("argus-service-2-2.exe"), b"file").unwrap();
+        assert!(clean(&directory, false).is_err());
+        let mut expected = kept.map(str::to_owned).to_vec();
+        expected.push("argus-service-1-1.exe".into());
+        expected.sort();
+        assert_eq!(names(&dir), expected);
+        drop(directory);
+    }
+
+    #[test]
+    fn update_preserves_taskmgr_recovery_files_and_proceeds_when_ifeo_is_held_by_other() {
+        let dir = std::env::temp_dir().join(format!(
+            "argus-install-ifeo-conflict-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let kept = [
+            "taskmgr-recovery.json",
+            "taskmgr-recovery.txt",
+            "argus-taskmgr-launcher.exe",
+            "argus-taskmgr-recover.exe",
+            "argus-taskmgr-ui.exe",
+        ];
+        for name in kept {
+            fs::write(dir.join(name), b"preserved").unwrap();
+        }
+        let mut world = World::installed(IMAGE, true);
+        world.running = true;
+
+        let swept = AtomicBool::new(false);
+        let conflict_restore = |_: &Path| -> Result<()> {
+            if !swept.load(Ordering::Relaxed) {
+                return Err(TASK_MANAGER_CONFLICT);
+            }
+            Ok(())
+        };
+
+        for action in ["update", "repair"] {
+            assert_eq!(
+                prepare_task_manager_update(action, &dir, |_| Ok(false), conflict_restore),
+                Ok(())
+            );
+        }
+        assert!(!swept.load(Ordering::Relaxed));
+        for name in kept {
+            assert!(dir.join(name).exists(), "missing preserved file {name}");
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"preserved");
+        }
+
+        // Proceeding with service update still succeeds and survives crashes.
+        assert_eq!(install_or_update(&mut world, ACCOUNT), Ok(()));
+        assert_eq!(world.build(), Some("new"));
+        assert!(world.running);
+        world.survives_a_crash();
+
+        // Install and active-replacement errors remain blocking.
+        assert_eq!(
+            prepare_task_manager_update("install", &dir, |_| Ok(false), conflict_restore),
+            Err(TASK_MANAGER_CONFLICT)
+        );
+        assert_eq!(
+            prepare_task_manager_update(
+                "update",
+                &dir,
+                |_| Ok(false),
+                |_| Err(TASK_MANAGER_ACTIVE)
+            ),
+            Err(TASK_MANAGER_ACTIVE)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

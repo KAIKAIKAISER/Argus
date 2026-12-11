@@ -1,18 +1,28 @@
+use crate::text_style_stack::TextStyleStack;
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
     Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
     LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
     StyleRefinement, TextStyle, WeakEntity,
 };
+use crate::{ElementIdStack, GroupHitboxes, HitboxId, SharedString};
 use crate::{Empty, Window};
 use anyhow::Result;
 use collections::FxHashSet;
 use refineable::Refineable;
+use smallvec::SmallVec;
 use std::mem;
 use std::{
     any::{TypeId, type_name},
     fmt,
     ops::Range,
+};
+
+// Argus patch, in a file of its own.
+mod argus_splice;
+use argus_splice::{
+    SplicedView, rebase_nested_paint, rebase_nested_prepaint, splice_holes, splice_paint,
+    splice_prepaint,
 };
 
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
@@ -44,7 +54,8 @@ impl AnyView {
     /// [Context::notify] was called on the backing entity since it was rendered
     /// (or [Window::refresh] is called, which ignores caching).
     pub fn cached(self, style: StyleRefinement) -> ViewElement<AnyView> {
-        self.into_element().cached(style)
+        let weak = self.downgrade();
+        self.into_element().cached(style).splicing(weak)
     }
 
     /// Convert this to a weak handle.
@@ -96,8 +107,16 @@ impl View for AnyView {
         Some(self.entity.entity_id())
     }
 
+    #[cfg(not(gpui_hot_reload))]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         (self.render)(&self, window, cx)
+    }
+
+    // The stored function pointer was captured from the original binary, so it must be looked up
+    // in the jump table to reach the patched render.
+    #[cfg(gpui_hot_reload)]
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        subsecond::HotFn::current(self.render).call((&self, window, cx))
     }
 }
 
@@ -124,6 +143,7 @@ impl IntoElement for AnyView {
 }
 
 /// A weak, dynamically-typed view handle.
+#[derive(Clone)]
 pub struct AnyWeakView {
     entity: AnyWeakEntity,
     render: fn(&AnyView, &mut Window, &mut App) -> AnyElement,
@@ -248,7 +268,10 @@ impl<T: Render> Entity<T> {
     /// uncached case.
     #[track_caller]
     pub fn cached(self, style: StyleRefinement) -> ViewElement<Entity<T>> {
-        ViewElement::with_type_name(self, type_name::<T>()).cached(style)
+        let weak = AnyWeakView::from(self.downgrade());
+        ViewElement::with_type_name(self, type_name::<T>())
+            .cached(style)
+            .splicing(weak)
     }
 }
 
@@ -259,6 +282,12 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    /// Argus patch: a cached view, to draw it again in place while the views
+    /// around it replay (`splice_holes`).
+    weak_view: Option<AnyWeakView>,
+    /// Argus patch: a cached view that renders whenever the view around it
+    /// does (`Self::following`).
+    following: bool,
     #[cfg(feature = "profiler")]
     view_type_name: &'static str,
     #[cfg(debug_assertions)]
@@ -281,12 +310,26 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
+            weak_view: None,
+            following: false,
             #[cfg(feature = "profiler")]
             view_type_name,
             view: Some(view),
             #[cfg(debug_assertions)]
             source: core::panic::Location::caller(),
         }
+    }
+
+    /// The name draw time profiling attributes this view to.
+    #[cfg(feature = "profiler")]
+    fn profiled_name(&self) -> &'static str {
+        self.view_type_name
+    }
+
+    /// Without the `profiler` feature no name is kept, and none is recorded.
+    #[cfg(not(feature = "profiler"))]
+    fn profiled_name(&self) -> &'static str {
+        ""
     }
 
     /// Enable caching of this view's rendered subtree, laid out at `style`.
@@ -302,12 +345,23 @@ impl<V: View> ViewElement<V> {
         self.cached_style = Some(style);
         self
     }
-}
 
-impl<V: View> IntoElement for ViewElement<V> {
-    type Element = Self;
+    /// Argus patch: how to render this cached view without the view around
+    /// it, so that it can be drawn again in place while that one replays.
+    fn splicing(mut self, view: AnyWeakView) -> Self {
+        self.weak_view = Some(view);
+        self
+    }
 
-    fn into_element(self) -> Self::Element {
+    /// Argus patch: this cached view renders whenever the view that holds
+    /// its element renders, as a view that is not cached does. It shows
+    /// state of the view around it, which changes without this one being
+    /// notified: it cannot be told current from stale there. It is cached
+    /// for the frames that draw it without the view around it, which
+    /// replays while this one is drawn again in place
+    /// (`Window::request_isolated_animation_frame`).
+    pub fn following(mut self) -> Self {
+        self.following = true;
         self
     }
 }
@@ -315,21 +369,91 @@ impl<V: View> IntoElement for ViewElement<V> {
 struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
-    /// The draw that last recorded these ranges (see `Window::paint_generation`).
-    drawn: u64,
+    /// The draws whose frame each range indexes (see
+    /// `Window::paint_generation`): the one that last prepainted the view
+    /// and the one that last painted it, by rendering it, by replaying it, or
+    /// by moving its range along with a replayed view around it
+    /// (`rebase_nested_prepaint`). They differ when a prepaint was not
+    /// followed by a paint (under an element that is hidden, say): the paint
+    /// range then indexes an older frame and must not be replayed.
+    prepainted: u64,
+    painted: u64,
     cache_key: ViewElementCacheKey,
+    /// The entities the view accessed while it was last drawn, in any phase,
+    /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    /// Argus patch: the view.
+    view: EntityId,
+    /// Argus patch: how to draw the view again in place while the views
+    /// around it replay (`splice_holes`), from when it last rendered.
+    splice: Option<SpliceContext>,
+}
+
+/// Argus patch: what a cached view was rendered and painted inside, for
+/// drawing it again without the views around it, which replay their last
+/// frame around it (`splice_holes`). The cache key holds the rest: bounds,
+/// content mask, text style and opacity at prepaint.
+struct SpliceContext {
+    view: AnyWeakView,
+    /// The element ids down to the view's own.
+    element_id_stack: ElementIdStack,
+    text_style_stack: TextStyleStack,
+    /// The views rendering around it, innermost last.
+    rendered_entity_stack: Vec<EntityId>,
+    rem_size: Pixels,
+    /// Set when the view is painted after it rendered.
+    paint: Option<SplicePaint>,
+}
+
+#[derive(Clone)]
+struct SplicePaint {
+    content_mask: ContentMask<Pixels>,
+    opacity: f32,
+    hover_fills_in_place: usize,
+    /// The groups painted around it (`group_hover` and the like).
+    groups: SmallVec<[(SharedString, HitboxId); 2]>,
+}
+
+/// Argus patch: what a cached view prepainted for its paint.
+#[doc(hidden)]
+pub struct ViewPrepaint(Prepainted);
+
+enum Prepainted {
+    /// Rendered: the element to paint.
+    Element(AnyElement),
+    /// Replayed around the cached views inside it that were drawn again in
+    /// their places, in order.
+    Spliced(Vec<SplicedView>),
 }
 
 struct ViewElementCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
+    opacity: f32,
+}
+
+#[cfg(not(gpui_hot_reload))]
+#[inline]
+fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+    view.render(window, cx).into_any_element()
+}
+
+/// Every view and component render passes through this hot-patchable boundary, so the
+/// patched code for that render and everything it calls runs on the next frame.
+#[cfg(gpui_hot_reload)]
+fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+    #[inline(never)]
+    fn render_view_impl<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+        view.render(window, cx).into_any_element()
+    }
+
+    subsecond::HotFn::current(render_view_impl::<V>).call((view, window, cx))
 }
 
 impl<V: View> Element for ViewElement<V> {
     type RequestLayoutState = Option<AnyElement>;
-    type PrepaintState = Option<AnyElement>;
+    type PrepaintState = Option<ViewPrepaint>;
 
     fn id(&self) -> Option<ElementId> {
         self.entity_id.map(ElementId::View)
@@ -354,14 +478,15 @@ impl<V: View> Element for ViewElement<V> {
             // Stateful path: create a reactive boundary.
             #[cfg(feature = "profiler")]
             let start = window.window_profiler.begin_view();
+            let name = self.profiled_name();
             let view = &mut self.view;
             let layout = request_layout_view(
                 entity_id,
-                self.view_type_name,
+                name,
                 self.cached_style.as_ref(),
                 window,
                 cx,
-                &mut |window, cx| view.take().unwrap().render(window, cx).into_any_element(),
+                &mut |window, cx| render_view(view.take().unwrap(), window, cx),
             );
             #[cfg(feature = "profiler")]
             window.window_profiler.end_view(
@@ -373,11 +498,7 @@ impl<V: View> Element for ViewElement<V> {
         } else {
             // Stateless path: isolate subtree via type name (no entity identity).
             request_layout_component(type_name::<V>(), window, cx, &mut |window, cx| {
-                self.view
-                    .take()
-                    .unwrap()
-                    .render(window, cx)
-                    .into_any_element()
+                render_view(self.view.take().unwrap(), window, cx)
             })
         }
     }
@@ -390,26 +511,22 @@ impl<V: View> Element for ViewElement<V> {
         element: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<AnyElement> {
+    ) -> Option<ViewPrepaint> {
         if let Some(entity_id) = self.entity_id {
             // Stateful path.
             #[cfg(feature = "profiler")]
             let start = window.window_profiler.begin_view();
             let prepainted = prepaint_view(
                 entity_id,
-                self.view_type_name,
+                self.profiled_name(),
+                self.weak_view.as_ref(),
+                self.following,
                 global_id,
                 bounds,
                 element,
                 window,
                 cx,
-                &mut |window, cx| {
-                    self.view
-                        .take()
-                        .unwrap()
-                        .render(window, cx)
-                        .into_any_element()
-                },
+                &mut |window, cx| render_view(self.view.take().unwrap(), window, cx),
             );
             #[cfg(feature = "profiler")]
             window.window_profiler.end_view(
@@ -516,52 +633,81 @@ fn request_layout_component(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn prepaint_view(
     entity_id: EntityId,
     _name: &'static str,
+    weak_view: Option<&AnyWeakView>,
+    // Whether the view's element was built by the view around it, which
+    // rendered, and asks the view to render with it
+    // (`ViewElement::following`).
+    following: bool,
     global_id: Option<&GlobalElementId>,
     bounds: Bounds<Pixels>,
     element: &mut Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
-) -> Option<AnyElement> {
+) -> Option<ViewPrepaint> {
     window.set_view_id(entity_id);
     window.with_rendered_view(entity_id, |window| {
         if let Some(mut element) = element.take() {
             element.prepaint(window, cx);
-            return Some(element);
+            return Some(ViewPrepaint(Prepainted::Element(element)));
         }
 
-        window.with_element_state::<ViewElementState, _>(
-            global_id.unwrap(),
-            |element_state, window| {
+        let global_id = global_id.unwrap();
+        let prepainted =
+            window.with_element_state::<ViewElementState, _>(global_id, |element_state, window| {
                 let content_mask = window.content_mask();
                 let text_style = window.text_style();
+                let opacity = window.element_opacity();
 
-                // The ranges index the last frame: only a view drawn in it can
-                // replay them. A view inside a replayed ancestor wasn't drawn.
+                // The ranges index the last frame: only a view prepainted and
+                // painted in it can replay them.
                 let generation = window.paint_generation();
-                if let Some(mut element_state) = element_state
-                    && element_state.cache_key.bounds == bounds
-                    && element_state.cache_key.content_mask == content_mask
-                    && element_state.cache_key.text_style == text_style
-                    && !window.dirty_views.contains(&entity_id)
-                    && !window.refreshing
-                    && element_state.drawn == generation.wrapping_sub(1)
-                    && !window.view_notified_during_draw(entity_id)
-                {
-                    element_state.drawn = generation;
-                    #[cfg(feature = "profiler")]
-                    window.window_profiler.record_view_reuse();
-                    let prepaint_start = window.prepaint_index();
-                    window.reuse_prepaint(element_state.prepaint_range.clone());
-                    cx.entities
-                        .extend_accessed(&element_state.accessed_entities);
-                    let prepaint_end = window.prepaint_index();
-                    element_state.prepaint_range = prepaint_start..prepaint_end;
+                // Opacity is compared by bits so that a NaN opacity still matches itself
+                // and the view keeps using its cache.
+                let current = element_state.filter(|element_state| {
+                    !following
+                        && element_state.cache_key.bounds == bounds
+                        && element_state.cache_key.content_mask == content_mask
+                        && element_state.cache_key.text_style == text_style
+                        && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                        && !window.refreshing
+                        && element_state.prepainted == generation.wrapping_sub(1)
+                        && element_state.painted == generation.wrapping_sub(1)
+                        && !window.view_notified_during_draw(entity_id)
+                });
+                if let Some(mut element_state) = current {
+                    if !window.dirty_views.contains(&entity_id) {
+                        element_state.prepainted = generation;
+                        #[cfg(feature = "profiler")]
+                        window.window_profiler.record_view_reuse();
+                        let previous = element_state.prepaint_range.clone();
+                        let prepaint_start = window.prepaint_index();
+                        window.reuse_prepaint(previous.clone());
+                        cx.entities
+                            .extend_accessed(element_state.accessed_entities.iter().copied());
+                        let prepaint_end = window.prepaint_index();
+                        rebase_nested_prepaint(window, &previous, &prepaint_start, generation);
+                        element_state.prepaint_range = prepaint_start..prepaint_end;
 
-                    return (None, element_state);
+                        return (None, element_state);
+                    }
+                    // Argus patch: drawn again only for isolated animations
+                    // inside it, it replays around the views that hold them.
+                    if let Some(holes) = splice_holes(window, entity_id, &element_state, generation)
+                    {
+                        #[cfg(feature = "profiler")]
+                        window.window_profiler.record_view_reuse();
+                        let spliced =
+                            splice_prepaint(window, cx, &mut element_state, holes, generation);
+                        return (
+                            Some(ViewPrepaint(Prepainted::Spliced(spliced))),
+                            element_state,
+                        );
+                    }
                 }
 
                 // A notified view renders the cached views inside it too: they
@@ -569,6 +715,22 @@ fn prepaint_view(
                 // a view inside it changed, replays those still current.
                 let refresh = window.refreshing || window.notified_views.contains(&entity_id);
                 let refreshing = mem::replace(&mut window.refreshing, refresh);
+                // Argus patch: what it renders inside, to draw it again in
+                // place later (`splice_holes`). Not under an image cache,
+                // which this does not keep.
+                let splice = weak_view
+                    .filter(|_| window.image_cache_stack.is_empty())
+                    .map(|view| SpliceContext {
+                        view: view.clone(),
+                        element_id_stack: window.element_id_stack.clone(),
+                        text_style_stack: window.text_style_stack.clone(),
+                        rendered_entity_stack: window
+                            .rendered_entity_stack
+                            .split_last()
+                            .map_or_else(Vec::new, |(_, around)| around.to_vec()),
+                        rem_size: window.rem_size(),
+                        paint: None,
+                    });
                 let prepaint_start = window.prepaint_index();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     #[cfg(feature = "profiler")]
@@ -587,21 +749,29 @@ fn prepaint_view(
                 window.refreshing = refreshing;
 
                 (
-                    Some(element),
+                    Some(ViewPrepaint(Prepainted::Element(element))),
                     ViewElementState {
                         accessed_entities,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
-                        drawn: generation,
+                        prepainted: generation,
+                        painted: 0,
                         cache_key: ViewElementCacheKey {
                             bounds,
                             content_mask,
                             text_style,
+                            opacity,
                         },
+                        view: entity_id,
+                        splice,
                     },
                 )
-            },
-        )
+            });
+        window
+            .next_frame
+            .cached_views
+            .insert(entity_id, global_id.clone());
+        prepainted
     })
 }
 
@@ -611,11 +781,11 @@ fn prepaint_component(
     element: &mut Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
-) -> Option<AnyElement> {
+) -> Option<ViewPrepaint> {
     window.with_id(ElementId::from(name), |window| {
         element.as_mut().unwrap().prepaint(window, cx);
     });
-    Some(element.take().unwrap())
+    Some(ViewPrepaint(Prepainted::Element(element.take().unwrap())))
 }
 
 #[inline(never)]
@@ -623,7 +793,7 @@ fn paint_view(
     entity_id: EntityId,
     cached: bool,
     global_id: Option<&GlobalElementId>,
-    element: &mut Option<AnyElement>,
+    prepaint: &mut Option<ViewPrepaint>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -636,23 +806,61 @@ fn paint_view(
                     let mut element_state = element_state.unwrap();
 
                     let paint_start = window.paint_index();
+                    let opacity = window.element_opacity();
+                    let generation = window.paint_generation();
 
-                    if let Some(element) = element {
-                        let refreshing = mem::replace(&mut window.refreshing, true);
-                        element.paint(window, cx);
-                        window.refreshing = refreshing;
-                    } else {
-                        window.reuse_paint(element_state.paint_range.clone());
+                    // Prepaint can only predict the opacity paint applies: an ancestor's
+                    // hover or drag-over style depends on this frame's hit test, which
+                    // isn't known until prepaint finishes. The key records what was
+                    // actually painted, and output replayed under a different opacity is
+                    // redrawn on the next frame.
+                    match prepaint.as_mut().map(|prepaint| &mut prepaint.0) {
+                        Some(Prepainted::Element(element)) => {
+                            let refreshing = mem::replace(&mut window.refreshing, true);
+                            let ((), accessed_entities) =
+                                cx.detect_accessed_entities(|cx| element.paint(window, cx));
+                            element_state.accessed_entities.extend(accessed_entities);
+                            window.refreshing = refreshing;
+                            element_state.cache_key.opacity = opacity;
+                            // Argus patch: what it was painted inside, to draw
+                            // it again in place (`splice_holes`).
+                            if let Some(splice) = element_state.splice.as_mut() {
+                                splice.paint = Some(SplicePaint {
+                                    content_mask: window.content_mask(),
+                                    opacity,
+                                    hover_fills_in_place: window.hover_fills_in_place,
+                                    groups: GroupHitboxes::innermost(cx),
+                                });
+                            }
+                        }
+                        Some(Prepainted::Spliced(spliced)) => {
+                            splice_paint(window, cx, &mut element_state, spliced, generation);
+                            if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
+                                window.request_animation_frame();
+                            }
+                        }
+                        None => {
+                            let previous = element_state.paint_range.clone();
+                            window.reuse_paint(previous.clone());
+                            rebase_nested_paint(window, &previous, &paint_start, generation);
+                            if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
+                                window.request_animation_frame();
+                            }
+                        }
                     }
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
+                    element_state.painted = generation;
 
                     ((), element_state)
                 },
             )
         } else {
-            element.as_mut().unwrap().paint(window, cx);
+            match prepaint.as_mut().map(|prepaint| &mut prepaint.0) {
+                Some(Prepainted::Element(element)) => element.paint(window, cx),
+                _ => panic!("an uncached view is painted from its prepainted element"),
+            }
         }
     });
 }
@@ -660,11 +868,14 @@ fn paint_view(
 #[inline(never)]
 fn paint_component(
     name: &'static str,
-    element: &mut Option<AnyElement>,
+    prepaint: &mut Option<ViewPrepaint>,
     window: &mut Window,
     cx: &mut App,
 ) {
     window.with_id(ElementId::Name(name.into()), |window| {
-        element.as_mut().unwrap().paint(window, cx);
+        match prepaint.as_mut().map(|prepaint| &mut prepaint.0) {
+            Some(Prepainted::Element(element)) => element.paint(window, cx),
+            _ => panic!("a component is painted from its prepainted element"),
+        }
     });
 }

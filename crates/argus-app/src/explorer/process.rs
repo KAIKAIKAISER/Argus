@@ -17,56 +17,17 @@ use windows::Win32::System::SystemServices::{
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetCurrentThreadId, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenProcess, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_CREATE_PROCESS, PROCESS_INFORMATION,
-    ResumeThread, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
+    PROCESS_CREATE_PROCESS, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use super::{ErrorKind, RestartError, Shell, Stage, token, token_data, verify_tokens};
-use crate::tasks::{Environment, Handle, quote, wide};
-
-struct ParentAttribute {
-    list: Vec<usize>,
-    parent: Box<HANDLE>,
-}
-
-impl ParentAttribute {
-    fn new(parent: HANDLE) -> windows::core::Result<Self> {
-        let mut bytes = 0;
-        let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut bytes) };
-        let mut list = vec![0; bytes.div_ceil(size_of::<usize>())];
-        let pointer = LPPROC_THREAD_ATTRIBUTE_LIST(list.as_mut_ptr().cast());
-        unsafe { InitializeProcThreadAttributeList(Some(pointer), 1, None, &mut bytes) }?;
-        let mut value = Self {
-            list,
-            parent: Box::new(parent),
-        };
-        unsafe {
-            UpdateProcThreadAttribute(
-                value.pointer(),
-                0,
-                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
-                Some((&raw const *value.parent).cast()),
-                size_of::<HANDLE>(),
-                None,
-                None,
-            )
-        }?;
-        Ok(value)
-    }
-
-    fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        LPPROC_THREAD_ATTRIBUTE_LIST(self.list.as_mut_ptr().cast())
-    }
-}
-
-impl Drop for ParentAttribute {
-    fn drop(&mut self) {
-        unsafe { DeleteProcThreadAttributeList(self.pointer()) };
-    }
-}
+use super::{
+    ErrorKind, RestartError, Shell, Stage, token, token_data, verify_replacement_token,
+    verify_shell_token,
+};
+use crate::tasks::{Environment, Handle, ParentAttribute, quote, wide};
 
 fn desktop() -> windows::core::Result<Vec<u16>> {
     fn name(handle: HANDLE) -> windows::core::Result<String> {
@@ -102,8 +63,7 @@ impl Prepared {
     pub(super) fn new(shell: &Shell) -> Result<Self, RestartError> {
         let shell_token = token(shell.process.0, true)?;
         let own = token(unsafe { GetCurrentProcess() }, false)?;
-        verify_tokens(shell_token.0, own.0, !argus_core::privilege::is_elevated())
-            .map_err(|e| e.at(Stage::Token))?;
+        verify_shell_token(shell_token.0, own.0).map_err(|e| e.at(Stage::Token))?;
         let parent = Handle(
             unsafe { OpenProcess(PROCESS_CREATE_PROCESS, false, shell.identity.pid) }
                 .map_err(|e| RestartError::win(ErrorKind::Permission, e).at(Stage::Spawn))?,
@@ -164,9 +124,9 @@ impl Prepared {
         startup.StartupInfo.lpDesktop = PWSTR(desktop.as_mut_ptr());
         startup.lpAttributeList = attribute.pointer();
         let mut info = PROCESS_INFORMATION::default();
-        // The parent's standard token is inherited even by an elevated caller.
-        // Launch the system Explorer directly: a RunAsAdmin compatibility flag
-        // on Argus must not prevent preparation of a standard-user replacement.
+        // Inherit the desktop's token, including an elevated desktop's original
+        // rights. Launch Explorer directly so Argus compatibility flags do not
+        // change the replacement's elevation requirements.
         unsafe {
             CreateProcessW(
                 PCWSTR(file.as_ptr()),
@@ -191,7 +151,7 @@ impl Prepared {
             pending: true,
         };
         let child_token = token(prepared.process.0, false)?;
-        verify_tokens(child_token.0, shell_token.0, true).map_err(|e| e.at(Stage::Token))?;
+        verify_replacement_token(child_token.0, shell_token.0).map_err(|e| e.at(Stage::Token))?;
         Ok(prepared)
     }
 
@@ -234,7 +194,7 @@ mod tests {
         let shell = Shell {
             identity: super::super::Identity {
                 pid: unsafe { GetCurrentProcessId() },
-                create_time: 0,
+                create_time: argus_core::ProcessBirthMs::KERNEL_BOOT,
             },
             process: Handle(
                 unsafe {
@@ -251,19 +211,10 @@ mod tests {
                 String::from_utf16_lossy(&directory[..length])
             ),
         };
-        let prepared = Prepared::new(&shell);
-        if argus_core::privilege::is_elevated() {
-            // Elevated parents must be rejected before a replacement is created.
-            assert!(matches!(
-                prepared,
-                Err(RestartError {
-                    kind: ErrorKind::Unsupported,
-                    ..
-                })
-            ));
-            return;
-        }
-        let prepared = prepared.unwrap_or_else(|error| panic!("{error:?}"));
+        let prepared = Prepared::new(&shell).unwrap_or_else(|error| panic!("{error:?}"));
+        let parent_token = token(shell.process.0, false).unwrap();
+        let child_token = token(prepared.process.0, false).unwrap();
+        verify_replacement_token(child_token.0, parent_token.0).unwrap();
         let previous = unsafe { SuspendThread(prepared.thread.0) };
         unsafe { ResumeThread(prepared.thread.0) };
         let mut observed = HANDLE::default();

@@ -37,6 +37,8 @@ struct BarState {
     hovered: bool,
     /// While the thumb is held: where in the thumb it was taken.
     grab: Option<Pixels>,
+    /// Original offset of a direct touch drag, restored on cancellation.
+    touch_start: Option<Point<Pixels>>,
     /// While the track is held: the pointer, and the repeating page steps.
     press: Option<(Point<Pixels>, Task<()>)>,
 }
@@ -49,18 +51,27 @@ struct Geometry {
     thumb: Bounds<Pixels>,
     visible: Pixels,
     max: Pixels,
+    /// A horizontal bar in a right-to-left interface: its content scrolls
+    /// from the right, and so does its thumb. Positions along it are
+    /// measured from its right edge, as the mirror image of a left-to-right
+    /// bar.
+    reversed: bool,
 }
 
 impl Geometry {
     fn along(&self, point: Point<Pixels>) -> Pixels {
         match self.axis {
             Axis::Vertical => point.y,
+            Axis::Horizontal if self.reversed => self.track.left() + self.track.right() - point.x,
             Axis::Horizontal => point.x,
         }
     }
 
     fn start(&self, bounds: Bounds<Pixels>) -> Pixels {
-        self.along(bounds.origin)
+        match self.axis {
+            Axis::Horizontal if self.reversed => self.along(point(bounds.right(), bounds.top())),
+            _ => self.along(bounds.origin),
+        }
     }
 
     fn length(&self, bounds: Bounds<Pixels>) -> Pixels {
@@ -160,10 +171,17 @@ impl Scrollbar {
             return None;
         }
         let visible = length - border * 2.;
+        // A right-to-left interface keeps its vertical bars on the left, where
+        // the mirrored layout leaves their room.
+        let right_to_left = gpui_kit::gpui::is_right_to_left_interface();
         let track = match self.axis {
             Axis::Vertical => Bounds::new(
                 point(
-                    viewport.right() - border - px(SIZE),
+                    if right_to_left {
+                        viewport.left() + border
+                    } else {
+                        viewport.right() - border - px(SIZE)
+                    },
                     viewport.top() + border + self.margin.0,
                 ),
                 size(px(SIZE), visible - self.margin.0 - self.margin.1),
@@ -208,7 +226,14 @@ impl Scrollbar {
                 size(px(SIZE), px(thumb_length)),
             ),
             Axis::Horizontal => Bounds::new(
-                point(track.left() + px(position), track.top()),
+                point(
+                    if right_to_left {
+                        track.right() - px(position) - px(thumb_length)
+                    } else {
+                        track.left() + px(position)
+                    },
+                    track.top(),
+                ),
                 size(px(thumb_length), px(SIZE)),
             ),
         };
@@ -218,15 +243,8 @@ impl Scrollbar {
             thumb,
             visible,
             max,
+            reversed: right_to_left && matches!(self.axis, Axis::Horizontal),
         })
-    }
-}
-
-impl IntoElement for Scrollbar {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -291,6 +309,19 @@ impl Element for Scrollbar {
                 "offsetX":f32::from(-self.handle.offset().x),
                 "thumb":geometry.map(|g| [f32::from(g.thumb.left()), f32::from(g.thumb.top()), f32::from(g.thumb.size.width), f32::from(g.thumb.size.height)])})
             );
+        }
+        // A bar drawn by another view than its scroller's follows a glide on
+        // its own: an isolated glide (`ScrollHandle::isolate_glides`) draws
+        // only the cached view around the scroller, and the view drawing the
+        // bar would replay. While the glide runs, the bar asks for that view's
+        // next frame. The glide steps in the scroller's prepaint, before this
+        // one (the bar comes after the list), so each frame shows its step.
+        if self
+            .view
+            .is_some_and(|scroller| scroller != window.current_view())
+            && self.handle.gliding()
+        {
+            window.request_isolated_animation_frame();
         }
         let Some(geometry) = self.geometry() else {
             // Nothing to scroll: a held thumb or track lets go.
@@ -370,11 +401,57 @@ impl Element for Scrollbar {
             let state = state.clone();
             let hitbox = hitbox.clone();
             let handle = handle.clone();
+            move |event: &TouchDragEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let mut bar = state.borrow_mut();
+                match event.phase {
+                    TouchPhase::Started => {
+                        if !hitbox.is_hovered(window)
+                            || !geometry.thumb.contains(&event.start_position)
+                        {
+                            return;
+                        }
+                        bar.touch_start = Some(handle.offset());
+                        bar.grab = Some(
+                            geometry.along(event.start_position) - geometry.start(geometry.thumb),
+                        );
+                        bar.press = None;
+                        window.prevent_default();
+                    }
+                    TouchPhase::Moved | TouchPhase::Ended if bar.touch_start.is_some() => {
+                        let start = geometry.along(event.position) - bar.grab.unwrap_or_default();
+                        set_along(&handle, geometry.offset_for_thumb(start));
+                        if event.phase == TouchPhase::Ended {
+                            bar.touch_start = None;
+                            bar.grab = None;
+                        }
+                    }
+                    TouchPhase::Cancelled if bar.touch_start.is_some() => {
+                        handle.set_offset(bar.touch_start.take().unwrap());
+                        bar.grab = None;
+                    }
+                    _ => return,
+                }
+                bar.hovered = false;
+                notify(cx);
+                cx.stop_propagation();
+            }
+        });
+
+        window.on_mouse_event({
+            let state = state.clone();
+            let hitbox = hitbox.clone();
+            let handle = handle.clone();
             move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
                 let mut state = state.borrow_mut();
+                if state.touch_start.is_some() {
+                    return;
+                }
                 if let Some(grab) = state.grab {
                     if event.pressed_button == Some(MouseButton::Left) {
                         let start = geometry.along(event.position) - grab;
@@ -560,17 +637,20 @@ pub(in crate::frontend) fn wheel_glide(
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture
                     || event.touch_phase != TouchPhase::Moved
                     || !hitbox.should_handle_scroll(window)
                 {
                     return;
                 }
-                let ScrollDelta::Lines(lines) = event.delta else {
-                    return;
+                // A wheel set to scroll one screen at a time sends pages.
+                let (amount, pages) = match event.delta {
+                    ScrollDelta::Lines(lines) => (lines, false),
+                    ScrollDelta::Pages(pages) => (pages, true),
+                    ScrollDelta::Pixels(_) => return,
                 };
-                let (axis, lines) = wheel_axis(lines, event.modifiers.shift);
+                let (axis, amount) = wheel_axis(amount, event.modifiers.shift);
                 let body = vertical.bounds();
                 let header = horizontal.bounds();
                 let rail = Bounds::new(
@@ -588,10 +668,15 @@ pub(in crate::frontend) fn wheel_glide(
                 } else {
                     &vertical
                 };
-                if lines.x == 0. && lines.y == 0. {
+                if amount.x == 0. && amount.y == 0. {
                     return;
                 }
-                if handle.scroll_by_lines(lines) {
+                let moved = if pages {
+                    handle.scroll_by_pages(amount, window.scale_factor())
+                } else {
+                    handle.scroll_by_lines(amount)
+                };
+                if moved {
                     cx.notify(view);
                     cx.stop_propagation();
                 } else if handle.wheel_target() != handle.offset() {
@@ -608,15 +693,16 @@ pub(in crate::frontend) fn wheel_glide(
     .size_full()
 }
 
-fn wheel_axis(lines: Point<f32>, shift: bool) -> (Axis, Point<f32>) {
+/// The axis a notch of `amount` (lines or pages) scrolls along, and the amount on it.
+fn wheel_axis(amount: Point<f32>, shift: bool) -> (Axis, Point<f32>) {
     // Windows already maps Shift+wheel to x. Synthetic and other platform events
     // can retain y, so only map it when x is empty.
-    if shift && lines.x == 0. {
-        (Axis::Horizontal, point(lines.y, 0.))
-    } else if lines.x.abs() > lines.y.abs() {
-        (Axis::Horizontal, point(lines.x, 0.))
+    if shift && amount.x == 0. {
+        (Axis::Horizontal, point(amount.y, 0.))
+    } else if amount.x.abs() > amount.y.abs() {
+        (Axis::Horizontal, point(amount.x, 0.))
     } else {
-        (Axis::Vertical, point(0., lines.y))
+        (Axis::Vertical, point(0., amount.y))
     }
 }
 

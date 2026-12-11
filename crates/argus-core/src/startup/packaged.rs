@@ -20,7 +20,9 @@ use windows::core::{HSTRING, PCWSTR};
 use super::{Key, StartupItem};
 use crate::actions::ActionError;
 use crate::meta::MetaStore;
-use crate::util::{from_wide, wide};
+// Apartment-local activation: this module's temporary apartments can unload
+// the DLLs a cached factory would point into.
+use crate::util::{activate, from_wide, wide};
 
 const SYSTEM_APP_DATA: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
 
@@ -72,13 +74,13 @@ fn attribute(node: &IXmlNode, name: &str) -> String {
     node.Attributes()
         .and_then(|attrs| attrs.GetNamedItem(&HSTRING::from(name)))
         .and_then(|value| value.InnerText())
-        .map(|s| s.to_string())
+        .map(|s| s.to_string_lossy())
         .unwrap_or_default()
 }
 
 fn tasks(xml: &str) -> windows::core::Result<Vec<Task>> {
-    let doc = XmlDocument::new()?;
-    let settings = XmlLoadSettings::new()?;
+    let doc = activate::<XmlDocument>()?;
+    let settings = activate::<XmlLoadSettings>()?;
     settings.SetProhibitDtd(true)?;
     settings.SetResolveExternals(false)?;
     doc.LoadXmlWithSettings(
@@ -106,7 +108,7 @@ fn tasks(xml: &str) -> windows::core::Result<Vec<Task>> {
         let arguments = extension
             .SelectSingleNode(&HSTRING::from("@*[local-name()='Parameters']"))
             .and_then(|value| value.InnerText())
-            .map(|s| s.to_string())
+            .map(|s| s.to_string_lossy())
             .unwrap_or_default();
         let kind = TaskKind {
             enabled_by_default: matches!(attribute(&node, "Enabled").as_str(), "true" | "1"),
@@ -116,12 +118,12 @@ fn tasks(xml: &str) -> windows::core::Result<Vec<Task>> {
                 || !node
                     .SelectSingleNode(&HSTRING::from("@*[local-name()='UserConfigurable']"))
                     .and_then(|value| value.InnerText())
-                    .is_ok_and(|value| matches!(value.to_string().as_str(), "false" | "0")),
+                    .is_ok_and(|value| matches!(value.to_string_lossy().as_str(), "false" | "0")),
             immediate_registration: managed_capability
                 && node
                     .SelectSingleNode(&HSTRING::from("@*[local-name()='ImmediateRegistration']"))
                     .and_then(|value| value.InnerText())
-                    .is_ok_and(|value| matches!(value.to_string().as_str(), "true" | "1")),
+                    .is_ok_and(|value| matches!(value.to_string_lossy().as_str(), "true" | "1")),
         };
         out.push(Task {
             id,
@@ -190,20 +192,20 @@ fn package_tasks(package: &Package) -> windows::core::Result<Vec<PackagedItem>> 
         return Ok(Vec::new());
     }
     let identity = package.Id()?;
-    let family = identity.FamilyName()?.to_string();
-    let full_name = identity.FullName()?.to_string();
-    let name = identity.Name()?.to_string();
+    let family = identity.FamilyName()?.to_string_lossy();
+    let full_name = identity.FullName()?.to_string_lossy();
+    let name = identity.Name()?.to_string_lossy();
     if !valid_component(&family) {
         return Ok(Vec::new());
     }
     let directory = package
         .InstalledPath()
         .or_else(|_| package.InstalledLocation().and_then(|folder| folder.Path()))?
-        .to_string();
+        .to_string_lossy();
     let executable_root = package
         .EffectivePath()
         .or_else(|_| package.EffectiveLocation().and_then(|folder| folder.Path()))
-        .map(|value| value.to_string())
+        .map(|value| value.to_string_lossy())
         .unwrap_or_else(|_| directory.clone());
     let manifest = Path::new(&directory).join("AppxManifest.xml");
     {
@@ -257,7 +259,7 @@ fn package_tasks(package: &Package) -> windows::core::Result<Vec<PackagedItem>> 
                         package
                             .DisplayName()
                             .ok()
-                            .map(|s| s.to_string())
+                            .map(|s| s.to_string_lossy())
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or_else(|| name.clone()),
@@ -272,7 +274,7 @@ fn package_tasks(package: &Package) -> windows::core::Result<Vec<PackagedItem>> 
                 publisher: package
                     .PublisherDisplayName()
                     .ok()
-                    .map(|s| s.to_string())
+                    .map(|s| s.to_string_lossy())
                     .filter(|s| !s.is_empty()),
                 description: None,
                 icon: None,
@@ -295,7 +297,7 @@ fn package_tasks(package: &Package) -> windows::core::Result<Vec<PackagedItem>> 
 
 pub(super) fn list(meta: &MetaStore) -> Vec<StartupItem> {
     let _apartment = Apartment::new();
-    let Ok(packages) = PackageManager::new()
+    let Ok(packages) = activate::<PackageManager>()
         .and_then(|m| m.FindPackagesByUserSecurityId(&HSTRING::new()))
         .inspect_err(|error| {
             crate::diagnostics::windows_failure("startup package enumeration", error)
@@ -308,7 +310,7 @@ pub(super) fn list(meta: &MetaStore) -> Vec<StartupItem> {
     let mut out = Vec::new();
     for package in packages {
         if let Ok(name) = package.Id().and_then(|id| id.FullName()) {
-            present.insert(name.to_string());
+            present.insert(name.to_string_lossy());
         }
         for PackagedItem { mut item, kind } in package_tasks(&package)
             .inspect_err(|error| {
@@ -431,7 +433,7 @@ pub(super) fn set_enabled(identity: &str, enabled: bool) -> Result<(), ActionErr
     }
     // Revalidate against the current user's installed manifest before any write.
     let _apartment = Apartment::new();
-    let manager = PackageManager::new()?;
+    let manager = activate::<PackageManager>()?;
     let packages = manager
         .FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::new(), &HSTRING::from(family))?;
     let registered = packages.into_iter().find_map(|p| {
@@ -439,7 +441,8 @@ pub(super) fn set_enabled(identity: &str, enabled: bool) -> Result<(), ActionErr
             .and_then(|d| d.Path())
             .ok()
             .and_then(|d| {
-                std::fs::read_to_string(Path::new(&d.to_string()).join("AppxManifest.xml")).ok()
+                std::fs::read_to_string(Path::new(&d.to_string_lossy()).join("AppxManifest.xml"))
+                    .ok()
             })
             .and_then(|xml| tasks(&xml).ok())
             .and_then(|items| items.into_iter().find(|t| t.id == task))
@@ -519,16 +522,16 @@ pub(super) fn set_enabled(identity: &str, enabled: bool) -> Result<(), ActionErr
             "startup package state verification",
             "stored state differs after write",
         );
-        return Err(ActionError::Os(crate::tr!("startup.changed")));
+        return Err(ActionError::StartupChanged);
     }
     Ok(())
 }
 
 fn blocked_error(reason: &str) -> ActionError {
-    ActionError::Os(match reason {
-        "managed" => crate::tr!("startup.managed"),
-        _ => crate::tr!("startup.unavailable"),
-    })
+    match reason {
+        "managed" => ActionError::StartupManaged,
+        _ => ActionError::StartupUnavailable,
+    }
 }
 
 #[cfg(test)]
@@ -545,6 +548,43 @@ mod tests {
         user_configurable: true,
         immediate_registration: false,
     };
+
+    #[test]
+    fn manifest_activation_survives_apartment_shutdown_between_threads() {
+        const CHILD: &str = "ARGUS_TEST_STARTUP_APARTMENT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            for _ in 0..3 {
+                std::thread::spawn(|| {
+                    let _apartment = Apartment::new();
+                    assert!(tasks("<Package/>").unwrap().is_empty());
+                })
+                .join()
+                .unwrap();
+            }
+            return;
+        }
+
+        // A child process prevents unrelated test apartments from keeping MTA alive.
+        use std::os::windows::process::CommandExt;
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "startup::packaged::tests::manifest_activation_survives_apartment_shutdown_between_threads",
+                "--test-threads=1",
+                "--no-capture",
+            ])
+            .env(CHILD, "1")
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "apartment restart child failed: {}\n{}\n{}",
+            result.status,
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+    }
 
     #[test]
     fn packaged_tasks_keep_distinct_ids_and_inherit_the_application_executable() {

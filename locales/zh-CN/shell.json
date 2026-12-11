@@ -12,6 +12,7 @@
     "startup": "启动",
     "network": "连接",
     "history": "历史",
+    "components": "组件",
     "settings": "设置",
     "about": "关于"
   },
@@ -49,13 +50,28 @@
   },
   "pause": "暂停刷新",
   "resume": "继续刷新",
-  "fileLock": {
-    "title": "查找文件占用（也可将文件拖放到窗口）",
-    "label": "查找占用文件的进程"
+  "window": {
+    "onTop": "置顶显示",
+    "onTopOff": "取消置顶显示"
+  },
+  "more": {
+    "label": "更多操作",
+    "runTask": "运行新任务…",
+    "fileLock": "查找占用文件的进程…",
+    "fileLockDetail": "可拖放文件",
+    "exportCsv": "导出当前页为 CSV…",
+    "csvFile": "CSV 文件",
+    "csvSaved": "已导出 CSV 文件。",
+    "csvFailed": "无法保存 CSV 文件。请检查目标文件夹的写入权限及文件是否被占用。",
+    "csvRows": "{count}行"
   },
   "details": {
     "label": "详细信息面板",
-    "mode": { "open": "始终显示", "auto": "选中进程时显示", "closed": "隐藏" },
+    "mode": {
+      "open": "始终显示",
+      "auto": "选中进程时显示",
+      "closed": "隐藏"
+    },
     "current": "详细信息面板：{mode}",
     "next": "单击改为“{mode}”，右键可直接选择"
   },
@@ -80,11 +96,31 @@
     "cached": "缓存",
     "pagedPool": "分页缓冲池",
     "uptime": "已运行",
-    "orderHeld": "指针位于列表上，暂停重新排序",
-    "orderHeldHint": "鼠标移出列表后按当前排序重新排列",
+    "orderHeld": "排序已暂停",
+    "orderHeldHint": "指针位于进程列表上，行位置保持不变，读数照常刷新；移出列表后按当前排序重新排列。",
     "paused": "已暂停刷新",
+    "holdHint": "在进程页和性能页按住 Ctrl 可临时暂停",
     "interval": "每 {seconds} 秒刷新",
     "version": "v{version}",
-    "versionHint": "Argus {version} · {channel}\n单击查看本版本的更新内容，右键复制版本号"
+    "versionHint": "Argus {version} · {build}\n单击查看本版本的更新内容，右键复制版本号"
+  },
+  "star": {
+    "title": "为 Argus 点亮 Star",
+    "body": "Argus 免费且开源。GitHub 上的 Star 能让更多人发现它，也是持续开发的动力。",
+    "open": "前往 GitHub",
+    "quiet": "不再提醒",
+    "off": "已关闭 Star 提醒，可在设置中重新开启。",
+    "settings": "打开设置"
+  },
+  "portable": {
+    "title": "当前运行的是免安装版",
+    "body": "免安装版不支持应用内更新，没有开始菜单快捷方式与卸载入口，特权服务与任务管理器替换也不随版本自动更新。日常使用建议改用安装版，现有设置与历史数据将保留。",
+    "website": "前往官网下载",
+    "github": "前往 GitHub 下载"
+  },
+  "pickWindow": {
+    "label": "拾取窗口定位进程",
+    "hint": "按住并拖动到目标窗口，松开后定位所属进程",
+    "dragNotice": "按住并拖动准星到目标窗口，松开后定位所属进程。"
   }
 }

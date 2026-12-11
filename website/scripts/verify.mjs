@@ -5,6 +5,7 @@ import { readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { languages, localized } from "../src/lib/languages.ts";
 import {
   assetLimit,
   downloadOrigin,
@@ -13,6 +14,7 @@ import {
   origin,
   repo,
 } from "./release.mjs";
+import { verifyLocalDownloads, verifyOnlineDownloads } from "./verify-downloads.mjs";
 
 const dist = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -133,6 +135,18 @@ async function local() {
   for (const [file, page] of pages) {
     const from = origin + "/" + file.replace(/index\.html$/, "");
     checkPageShell(page, from);
+    // The page's address returns this file for Accept: text/markdown.
+    if (file.endsWith("index.html") && !["404/index.html", "_not-found/index.html"].includes(file)) {
+      const copy = file.replace(/html$/, "md");
+      assert(siteFiles.has(copy), "Missing Markdown copy " + copy);
+      const markdown = await readFile(join(dir, copy), "utf8");
+      assert(
+        markdown.startsWith("---\ntitle: ") &&
+          markdown.includes(`\nurl: "${from}"\n---\n\n`) &&
+          /^# \S/m.test(markdown),
+        copy + ": unexpected front matter or body",
+      );
+    }
     for (const href of page.links) {
       const url = new URL(href, from);
       if (url.origin !== origin) continue;
@@ -156,12 +170,13 @@ async function local() {
     "privacy/",
     "signing/",
   ]) {
-    for (const prefix of ["", "en/"]) {
+    for (const { id } of languages) {
+      const prefix = id === "zh" ? "" : id + "/";
       const page = pages.get(prefix + path + "index.html");
       assert(page, "Missing localized page " + prefix + path);
       assert.equal(page.canonical, origin + "/" + prefix + path);
-      assert.equal(page.alternates.get("en"), origin + "/en/" + path);
-      assert.equal(page.alternates.get("zh-CN"), origin + "/" + path);
+      for (const alternate of languages)
+        assert.equal(page.alternates.get(alternate.tag), origin + localized(alternate.id, "/" + path));
       if (path === "" || path === "download/") {
         const app = page.schemas.find(
           (s) => s["@type"] === "SoftwareApplication",
@@ -188,6 +203,16 @@ async function local() {
   const sitemap = await readFile(join(dir, "sitemap.xml"), "utf8");
   for (const edition of editions) {
     const index = pages.get(edition.base.slice(1) + "index.html");
+    // The sidebar lists every chapter's pages; a page with pages of its own is a
+    // folder that opens on its page, so those pages are linked from there.
+    const openedFrom = new Map(
+      edition.nav.flatMap((group) =>
+        group.items.flatMap((item) => (item.children ?? []).map((child) => [child.path, item.path])),
+      ),
+    );
+    const linked = (url) =>
+      index.links.includes(url) ||
+      Boolean(pages.get(openedFrom.get(url)?.slice(1) + "index.html")?.links.includes(url));
     for (const [file, url] of Object.entries(edition.routes)) {
       const page = pages.get(url.slice(1) + "index.html");
       assert(page, "Missing document " + url);
@@ -200,27 +225,37 @@ async function local() {
         canonical === url,
         "Sitemap entry for " + url,
       );
-      assert(
-        index.links.includes(url),
-        "Document missing from navigation: " + url,
-      );
+      assert(linked(url), "Document missing from navigation: " + url);
       assert(page.schemas.some((s) => s["@type"] === "BreadcrumbList"), url);
       // "Copy Markdown" and "View as Markdown" read this file.
       assert(siteFiles.has("llms.mdx" + url + "content.md"), "Missing Markdown for " + url);
     }
   }
   const moved = await readFile(join(dir, "_redirects"), "utf8");
-  for (const from of ["/questions/", "/en/questions/", "/search/"])
+  // Each old address also redirects as index.md, where requests for Markdown arrive.
+  for (const from of ["/questions/", "/en/questions/", "/search/"].flatMap((path) => [path, path + "index.md"]))
     assert(
       moved.split("\n").some((line) => line.startsWith(from + " ")),
       "Missing redirect for " + from,
     );
-  // The search dialog filters by edition; both must be in the exported index.
-  const search = await readFile(join(dir, "docs-search.json"), "utf8");
-  assert(
-    search.includes('"stable"') && search.includes('"dev"'),
-    "The search index is missing an edition",
-  );
+  // The search dialog loads one exported compact index per edition.
+  for (const edition of ["stable", "dev"]) {
+    const index = JSON.parse(await readFile(join(dir, "docs-search", edition + ".json"), "utf8"));
+    const pagesList = Array.isArray(index.pages) ? index.pages : [];
+    assert(
+      index.v === 1 &&
+        index.edition === edition &&
+        pagesList.length > 0 &&
+        pagesList.every(
+          ([url, title, , sections]) =>
+            typeof url === "string" &&
+            typeof title === "string" &&
+            Array.isArray(sections) &&
+            (url === "/docs/dev/" || url.startsWith("/docs/dev/")) === (edition === "dev"),
+        ),
+      "Invalid search index for the " + edition + " edition",
+    );
+  }
   const llms = await readFile(join(dir, "llms.txt"), "utf8");
   assert(
     llms.startsWith("# Argus\n\n> ") && llms.includes(release.files.installer.url),
@@ -238,6 +273,12 @@ async function local() {
       );
   }
   assert(siteFiles.has("llms-full.txt"), "Missing llms-full.txt");
+  const robots = await readFile(join(dir, "robots.txt"), "utf8");
+  assert(
+    /^User-agent: \*\nContent-Signal: ai-train=(?:yes|no), search=(?:yes|no), ai-input=(?:yes|no)\n/.test(robots) &&
+      robots.includes("\nDisallow: /*index.md$\n"),
+    "Invalid robots.txt",
+  );
   const security = await readFile(join(dir, ".well-known/security.txt"), "utf8");
   assert(
     security.includes("Expires:") &&
@@ -254,33 +295,21 @@ async function local() {
         `${service}/${item} exceeds Free asset size`,
       );
   }
-  const sums = await readFile(
-    join(dist, "downloads", release.tag, "SHA256SUMS.txt"),
-    "utf8",
-  );
-  const redirects = await readFile(
-    join(dist, "downloads", "_redirects"),
-    "utf8",
-  );
-  for (const f of Object.values(release.files)) {
-    assert(sums.includes(f.sha256));
-    if (f.size <= assetLimit)
-      assert.equal(
-        createHash("sha256")
-          .update(await readFile(join(dist, "downloads", release.tag, f.name)))
-          .digest("hex"),
-        f.sha256,
-      );
-    else
-      assert(redirects.includes(`/${release.tag}/${f.name} ${f.upstream} 302`));
-  }
+  await verifyLocalDownloads(dist, release);
   for (const channel of ["latest", "beta"]) {
     const m = JSON.parse(
       await readFile(join(dist, "updates", channel + ".json"), "utf8"),
     );
-    const expected = `${downloadOrigin}/v${m.version}/${filenames(m.version).installer}`;
+    const hasArm64 = Boolean(m.platforms["windows-aarch64"]);
+    const names = filenames(m.version, hasArm64);
+    const expected = `${downloadOrigin}/v${m.version}/${names.installer}`;
     for (const key of ["windows-x86_64", "windows-x86_64-nsis"])
       assert.equal(m.platforms[key].url, expected);
+    if (names.installerArm64) {
+      const expectedArm64 = `${downloadOrigin}/v${m.version}/${names.installerArm64}`;
+      for (const key of ["windows-aarch64", "windows-aarch64-nsis"])
+        assert.equal(m.platforms[key].url, expectedArm64);
+    }
   }
   console.log(
     `Validated ${pages.size} HTML files, ${links} internal links and anchors, verified downloads and Free limits.`,
@@ -288,27 +317,23 @@ async function local() {
 }
 
 async function online(service) {
+  if (service === "downloads") return verifyOnlineDownloads(release);
   const targets =
-    service === "downloads"
-      ? Object.values(release.files).map((f) => [
-          f.url,
-          f.sha256,
-          f.size <= assetLimit,
-        ])
-      : service === "updates"
-        ? ["latest", "beta"].map((c) => [`${feedOrigin}/${c}.json`, null])
-        : service === "www"
-          ? [["https://www.argustask.com/download/", null]]
-          : [
-              [origin + "/", null],
-              [origin + "/en/", null],
-              [origin + "/en/download/", null],
-              [origin + "/docs/guide/", null],
-              [origin + "/docs/dev/", null],
-              [origin + "/docs-search.json", null],
-              [origin + "/.well-known/security.txt", null],
-            ];
-  for (const [url, hash, mirrored] of targets) {
+    service === "updates"
+      ? ["latest", "beta"].map((c) => [`${feedOrigin}/${c}.json`, null])
+      : service === "www"
+        ? [["https://www.argustask.com/download/", null]]
+        : [
+            ...languages.flatMap(({ id }) => ["/", "/download/", "/changelog/"].map(path => [origin + localized(id, path), null])),
+            [origin + "/docs/guide/", null],
+            [origin + "/docs/dev/", null],
+            [origin + "/docs-search/stable.json", null],
+            [origin + "/docs-search/dev.json", null],
+            [origin + "/.well-known/security.txt", null],
+            [origin + "/robots.txt", null],
+            [origin + "/en/download/index.md", null],
+          ];
+  for (const [url] of targets) {
     let last;
     for (let attempt = 0; attempt < 6; attempt++) {
       try {
@@ -321,12 +346,7 @@ async function online(service) {
           assert.equal(res.headers.get("location"), origin + "/download/");
         } else {
           assert.equal(res.status, 200, url);
-          if (hash) {
-            if (mirrored) assert.equal(new URL(res.url).origin, downloadOrigin);
-            const digest = createHash("sha256");
-            for await (const block of res.body) digest.update(block);
-            assert.equal(digest.digest("hex"), hash);
-          } else if (service === "updates") {
+          if (service === "updates") {
             const name = new URL(url).pathname.slice(1);
             assert.deepEqual(
               await res.json(),
@@ -366,6 +386,29 @@ async function online(service) {
     }
     if (last)
       throw Error(`Public verification failed: ${url}`, { cause: last });
+  }
+  if (service === "site") await negotiation();
+}
+
+// Accept: text/markdown reaches index.md through a URL Rewrite Rule configured
+// in the Cloudflare dashboard, outside this deployment, so a missing rule only
+// warns.
+async function negotiation() {
+  const url = origin + "/en/download/";
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: "text/markdown, text/html;q=0.9" },
+      signal: AbortSignal.timeout(20000),
+    });
+    const built = await readFile(join(dist, "site/en/download/index.md"));
+    const body = Buffer.from(await res.arrayBuffer());
+    assert.equal(res.status, 200);
+    assert(res.headers.get("content-type")?.startsWith("text/markdown"), "returns " + res.headers.get("content-type"));
+    assert(body.equals(built), "differs from the build");
+    console.log(`Verified Markdown negotiation at ${url}`);
+  } catch (error) {
+    const message = `Markdown negotiation at ${url} failed (${error.message}). Check the URL Rewrite Rule in docs/development/website.md.`;
+    console.warn(process.env.GITHUB_ACTIONS ? "::warning::" + message : message);
   }
 }
 const service = process.argv[2];

@@ -7,7 +7,9 @@ import { createHash } from "node:crypto";
 import { availableParallelism } from "node:os";
 import assert from "node:assert/strict";
 import { physicalPixelsMatch, summarizeFrames } from "./perf-frames.mjs";
-import { cleanupTestProfile, testDirectories } from "./lib/owned-test.mjs";
+import { cleanupTestProfile, panics, testDirectories } from "./lib/owned-test.mjs";
+import { outdatedSize, windowProbe } from "./lib/window-probe.mjs";
+import { repeatUntil, waitForLayout } from "./lib/perf-steps.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 process.chdir(root);
@@ -18,6 +20,7 @@ const flag = (name, fallback) => {
   return index < 0 ? fallback : process.argv[index + 1];
 };
 const output = resolve("target/native-validation", label);
+const logs = [];
 mkdirSync(output, { recursive: true });
 const executable = resolve(output, "argus.exe");
 const sourceExecutable = resolve(input ?? "target/release/argus.exe");
@@ -25,6 +28,11 @@ copyFileSync(sourceExecutable, executable);
 if (process.env.ARGUS_PROBE_STACK_FILE && existsSync(resolve(dirname(sourceExecutable), "argus.pdb")))
   copyFileSync(resolve(dirname(sourceExecutable), "argus.pdb"), resolve(output, "argus.pdb"));
 const identifier = flag("--identifier", `dev.argus.taskmanager.test.${label}`);
+const backgroundInterval = Number(flag("--background-interval", 5000));
+assert([500, 1000, 2000, 5000, 10000, 30000].includes(backgroundInterval), "invalid background interval");
+const recordHistory = process.argv.includes("--history");
+// Hardware acceleration off: the software rasterizer draws the window.
+const softwareRendering = process.argv.includes("--software-rendering");
 const [config] = testDirectories(identifier);
 mkdirSync(config, { recursive: true });
 writeFileSync(
@@ -33,13 +41,17 @@ writeFileSync(
     language: "zh-CN",
     theme: "dark",
     onboarding: 1,
-    closeToTray: false,
-    history: false,
+    // A hidden phase presses the close button, as leaving for the tray does.
+    closeToTray: true,
+    history: recordHistory,
+    minimizedInterval: backgroundInterval,
+    trayInterval: backgroundInterval,
     hotkeyEnabled: false,
     updateCheck: false,
+    hardwareAcceleration: !softwareRendering,
   }),
 );
-const probe = resolve(flag("--probe", "target/release/argus-window-probe.exe"));
+const probe = windowProbe(flag("--probe")).path;
 const seconds = Number(flag("--seconds", 20));
 const warmup = Number(flag("--warmup", 25));
 const captureEnabled = !process.argv.includes("--no-capture");
@@ -71,7 +83,7 @@ const phases = scenario ? JSON.parse(readFileSync(resolve(scenario), "utf8")) : 
   "processes:fluid,processes:off,performance:fluid,logical:fluid,settings:off,hidden:off",
 ).split(",").map((phase) => {
   const [page, motion] = phase.split(":");
-  return { name: `${page}-${motion}`, hidden: page === "hidden", state: {
+  return { name: `${page}-${motion}`, hidden: page === "hidden", minimized: page === "minimized", state: {
     page: page === "logical" ? "performance" : page,
     cpuMode: page === "logical" ? "logical" : "overall", motion,
   }};
@@ -93,6 +105,8 @@ const result = {
   captureCycles,
   captureEnabled,
   requestedClient: { width, height, uiScale },
+  backgroundInterval,
+  recordHistory,
   phases,
   fixture: fixture ? createHash("sha256").update(readFileSync(fixture)).digest("hex") : null,
   streamFixture,
@@ -106,6 +120,7 @@ const result = {
     opaqueWindow: process.argv.includes("--opaque-window") || ["1", "true"].includes(process.env.ARGUS_GPUI_OPAQUE_WINDOW),
     prefixCompositionDisabled: Object.hasOwn(process.env, "ARGUS_GPUI_DISABLE_PREFIX_COMPOSITION"),
     linearAreaDisabled: Object.hasOwn(process.env, "ARGUS_GPUI_DISABLE_LINEAR_AREA"),
+    softwareRendering,
     sceneCacheDisabled: Object.hasOwn(process.env, "ARGUS_GPUI_DISABLE_SCENE_CACHE"),
     performanceCores: !!process.env.ARGUS_PROBE_PERFORMANCE_CORES,
     clockRate: process.env.ARGUS_PROBE_CLOCK_DLL ? Number(process.env.ARGUS_TEST_CLOCK_RATE) : null,
@@ -127,7 +142,8 @@ const child = spawn(
   {
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
-    env: process.env,
+    // A test instance records history only when told to; the setting alone is not enough.
+    env: recordHistory ? { ...process.env, ARGUS_TEST_HISTORY: "1" } : process.env,
   },
 );
 let shown,
@@ -175,6 +191,15 @@ async function mark(tag) {
     await sleep(50);
   }
   throw Error(`Missing mark ${tag}: ${stderr}`);
+}
+async function dispatchControl(control) {
+  const start = result.events.length;
+  if (control.app) app(control.app);
+  if (control.probe) send(control.probe);
+  const label = control.app?.inspectLayout;
+  if (label && !(await waitForLayout(result.events, start, label, () => exited, sleep))) {
+    throw Error(`Missing layout inspection ${label}: ${stderr}`);
+  }
 }
 const sum = (rows, field) => rows.reduce((total, row) => total + row[field], 0);
 function summarize(tag, before, after) {
@@ -227,7 +252,9 @@ try {
     const limit = result.events.find(e => e.event === "started")?.jobCommitLimit;
     assert(limit > 0 && limit <= 2 * 1024 ** 3, "streamed replay requires a window probe with the 2 GiB job commit limit");
   }
-  send(`size ${width} ${height}`);
+  const outdated = outdatedSize(result.events.find((e) => e.event === "started"), probe);
+  assert(!outdated, outdated);
+  send(`size ${width} ${height} px`);
   for (let i = 0; i < 200 && !result.events.some((event) => event.event === "resized") && !exited; i++)
     await sleep(50);
   result.client = result.events.findLast((event) => event.event === "resized");
@@ -253,13 +280,17 @@ try {
     await sleep(150);
   }
   for (const [index, phase] of phases.entries()) {
-    if (phase.hidden) send("hide");
-    else {
-      if (index > 0 && phases[index - 1].hidden) send("show");
-      app(phase.state);
+    // Consecutive phases in the tray or on the taskbar stay there, to
+    // measure before and after the hidden window gives its memory back.
+    const placement = (phase) => (phase?.hidden ? "close" : phase?.minimized ? "minimize" : "show");
+    const [previous, next] = [placement(phases[index - 1]), placement(phase)];
+    if (previous !== next) {
+      if (previous !== "show") send("show");
+      if (next !== "show") send(next);
     }
+    if (next === "show") app(phase.state);
     const tag = `${index}-${phase.name}`;
-    app({ pointerOutside: true, inspectLayout: `${tag}-begin` });
+    await dispatchControl({ app: { pointerOutside: true, inspectLayout: `${tag}-begin` } });
     // Inspection invalidates the test UI. Let it settle before the timing mark.
     await sleep(2500);
     {
@@ -287,21 +318,15 @@ try {
     const before = await mark(`${tag}-begin`);
     if (phase.repeat) {
       const until = performance.now() + durationOf(phase) * 1000;
-      let step = 0;
-      while (performance.now() < until) {
-        const control = phase.repeat[step++ % phase.repeat.length];
-        if (control.app) app(control.app);
-        if (control.probe) send(control.probe);
-        await sleep(Math.min(control.waitMs ?? 100, Math.max(0, until - performance.now())));
-      }
+      await repeatUntil(phase.repeat, until, dispatchControl, sleep);
     } else await sleep(durationOf(phase) * 1000);
     const after = await mark(`${tag}-end`);
-    app({ inspectLayout: `${tag}-end` });
+    await dispatchControl({ app: { inspectLayout: `${tag}-end` } });
     const summary = summarize(tag, before, after);
     result.summaries.push(summary);
     writeFileSync(resolve(output, "result.json"), JSON.stringify(result, null, 2));
     console.log(JSON.stringify(summary));
-    if (!phase.hidden && process.argv.includes("--capture")) {
+    if (next === "show" && process.argv.includes("--capture")) {
       const shot = spawnSync(probe, ["capture", String(shown.pid), resolve(output, `${tag}.png`)], {
         windowsHide: true,
         encoding: "utf8",
@@ -320,10 +345,10 @@ try {
   for (let i = 0; i < 240 && !exited; i++) await sleep(50);
   child.stdin.end();
   result.stderr = stderr;
-  if (exited) cleanupTestProfile(identifier);
+  if (exited) logs.push(...cleanupTestProfile(identifier, { logs: resolve(output, "logs") }));
   writeFileSync(resolve(output, "result.json"), JSON.stringify(result, null, 2));
 }
-assert.equal(result.exitCode, 0, stderr);
+assert.equal(result.exitCode, 0, [stderr, ...panics(logs)].join("\n"));
 assert.equal(result.invalidStructuredLines, 0, "measurement stream contained corrupted JSON lines");
 assert(result.captureClosedBeforeExit, "capture teardown did not complete before window shutdown");
 assert(!result.events.some((event) => event.event === "focusViolation"), "focus isolation failed");

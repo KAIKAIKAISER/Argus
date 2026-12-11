@@ -1,7 +1,9 @@
 //! In-place window fades: showing, hiding to the
 //! tray, minimizing and restoring fade the whole window instead of the system's
 //! zoom animations. Native visibility still drives sampling; the temporary
-//! layered style exists only while a fade is running.
+//! layered style exists only while a fade is running. DWM's own transitions
+//! are suppressed only around the fades, so maximizing and restoring a shown
+//! window keep the system animation.
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -13,14 +15,12 @@ mod native_tests;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Shell::{
-    DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
-};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA,
     PostMessageW, SC_MINIMIZE, SC_RESTORE, STYLESTRUCT, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWNOACTIVATE, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow,
-    WM_APP, WM_NCDESTROY, WM_STYLECHANGED, WM_STYLECHANGING, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
+    SW_SHOWNA, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow, WM_APP,
+    WM_NCDESTROY, WM_STYLECHANGED, WM_STYLECHANGING, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
     WS_EX_LAYERED,
 };
 
@@ -124,10 +124,25 @@ struct Motion {
     layered: Cell<bool>,
     opacity: Cell<u8>,
     shown: Cell<bool>,
+    /// Whether DWM transitions are currently suppressed for this window.
+    suppressed: Cell<bool>,
     ticker: RefCell<Option<Arc<Ticker>>>,
+    /// Told once a change of visibility made here has ended.
+    changed: fn(HWND),
 }
 
 impl Motion {
+    /// DWM transitions stay suppressed while a fade runs and while the window
+    /// is minimized or hidden, so every way back fades in without the system's
+    /// zoom. A shown window keeps them: maximizing, restoring from maximized and
+    /// snapping use the system animation, which the window motion does not replace.
+    fn sync_transitions(&self, hwnd: HWND) {
+        let suppress = self.enabled.get() && (self.fade.get().is_some() || !shown(hwnd));
+        if self.suppressed.replace(suppress) != suppress {
+            suppress_native_transitions(hwnd, suppress);
+        }
+    }
+
     fn set_enabled(&self, hwnd: HWND, enabled: bool) {
         if self.enabled.replace(enabled) == enabled {
             return;
@@ -142,7 +157,7 @@ impl Motion {
                 self.opaque(hwnd);
             }
         }
-        suppress_native_transitions(hwnd, enabled);
+        self.sync_transitions(hwnd);
     }
     fn change(&self, hwnd: HWND, target: Target) {
         CHANGING.fetch_add(1, Ordering::Relaxed);
@@ -151,7 +166,7 @@ impl Motion {
         drop(guard);
         if !changing_visibility() {
             self.shown.set(shown(hwnd));
-            crate::shell::resync_visibility(hwnd);
+            (self.changed)(hwnd);
         }
     }
 
@@ -196,6 +211,8 @@ impl Motion {
             self.change(hwnd, target);
         }
         self.opaque(hwnd);
+        // After the change: minimizing or hiding still runs with transitions suppressed.
+        self.sync_transitions(hwnd);
     }
 
     fn start_clock(&self, hwnd: HWND) -> bool {
@@ -244,6 +261,7 @@ impl Motion {
             self.finish(hwnd, target);
             if target == Target::Shown {
                 self.change(hwnd, target);
+                self.sync_transitions(hwnd);
             }
             return;
         }
@@ -260,9 +278,11 @@ impl Motion {
         if !self.alpha(hwnd, from) {
             self.finish(hwnd, target);
             self.change(hwnd, target);
+            self.sync_transitions(hwnd);
             return;
         }
         self.fade.set(Some(Fade::new(from, target)));
+        self.sync_transitions(hwnd);
         LEAVING.store(target != Target::Shown, Ordering::Relaxed);
         if target == Target::Shown && !shown {
             self.change(hwnd, target);
@@ -283,7 +303,8 @@ fn apply(hwnd: HWND, target: Target) {
     unsafe {
         let command = match target {
             Target::Shown if IsIconic(hwnd).as_bool() => SW_RESTORE,
-            Target::Shown => SW_SHOWNOACTIVATE,
+            // A hidden or already visible window keeps its current placement.
+            Target::Shown => SW_SHOWNA,
             Target::Hidden => SW_HIDE,
             Target::Minimized => SW_MINIMIZE,
         };
@@ -292,7 +313,9 @@ fn apply(hwnd: HWND, target: Target) {
 }
 
 /// Installed on the window's thread before it can be minimized or restored.
-pub fn install(hwnd: HWND) {
+/// `changed` hears of each change of visibility made here once it has ended:
+/// the window's own messages are not acted on while one is under way.
+pub fn install(hwnd: HWND, changed: fn(HWND)) {
     unsafe {
         let motion = Box::into_raw(Box::new(Motion {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -302,12 +325,14 @@ pub fn install(hwnd: HWND) {
             layered: Cell::new(false),
             opacity: Cell::new(255),
             shown: Cell::new(shown(hwnd)),
+            suppressed: Cell::new(false),
             ticker: RefCell::new(None),
+            changed,
         }));
         if !SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, motion as usize).as_bool() {
             drop(Box::from_raw(motion));
-        } else if enabled() {
-            suppress_native_transitions(hwnd, true);
+        } else {
+            (*motion).sync_transitions(hwnd);
         }
     }
 }
@@ -365,10 +390,8 @@ fn dispatch(hwnd: HWND, op: Op) {
 }
 
 fn perform(hwnd: HWND, op: Op) {
-    let mut data = 0;
-    let found =
-        unsafe { GetWindowSubclass(hwnd, Some(procedure), SUBCLASS, Some(&mut data)) }.as_bool();
-    let motion = found.then(|| unsafe { &*(data as *const Motion) });
+    let motion = crate::subclass::data(hwnd, Some(procedure), SUBCLASS)
+        .map(|data| unsafe { &*(data as *const Motion) });
     match (motion, op) {
         (Some(motion), Op::Enable(enabled)) => {
             motion.set_enabled(hwnd, enabled);
@@ -483,6 +506,7 @@ unsafe extern "system" fn procedure(
                 motion.stop_clock();
                 motion.opaque(hwnd);
             }
+            motion.sync_transitions(hwnd);
         }
     }
     result

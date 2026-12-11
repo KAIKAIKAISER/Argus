@@ -13,7 +13,8 @@ pub(in crate::frontend) enum Tone {
 
 /// A deferred piece of work on the desktop: a toast action, a confirmed step.
 pub(in crate::frontend) type Handler = Rc<dyn Fn(&mut Desktop, &mut Window, &mut Context<Desktop>)>;
-type Pick = Rc<dyn Fn(&mut Desktop, usize, &mut Window, &mut Context<Desktop>)>;
+pub(in crate::frontend) type Pick =
+    Rc<dyn Fn(&mut Desktop, usize, &mut Window, &mut Context<Desktop>)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::frontend) enum ToastKind {
@@ -26,6 +27,8 @@ pub(in crate::frontend) enum ToastKind {
 pub(in crate::frontend) struct Toast {
     pub id: u64,
     pub kind: ToastKind,
+    /// A heading over the text, for a notice that says more than a line.
+    pub title: Option<String>,
     pub text: String,
     pub actions: Vec<(String, Handler)>,
     pub born: Instant,
@@ -46,6 +49,51 @@ pub(in crate::frontend) struct OpenSelect {
     pub pick: Pick,
     pub opened: Instant,
     pub scroll: ScrollHandle,
+    /// An option that acts even while it is the selected one (one opening a
+    /// dialog).
+    pub again: Option<usize>,
+    /// The options are being listed again (`select_relisted`): none is
+    /// picked until they come and take the place of those shown (`relist`).
+    pub listing: bool,
+}
+
+impl OpenSelect {
+    fn activate(&mut self, index: usize) {
+        self.active = index;
+        self.scroll.scroll_to_item(index);
+    }
+
+    /// Takes the options listed again, with what picking each does, in
+    /// place of those shown; `listing` while more are still to come. The
+    /// active option stays where the options read the same.
+    pub(in crate::frontend) fn relist(
+        &mut self,
+        options: Vec<String>,
+        selected: Option<usize>,
+        pick: Pick,
+        listing: bool,
+    ) {
+        let same = options == self.options;
+        self.options = options;
+        self.selected = selected;
+        self.pick = pick;
+        self.listing = listing;
+        if !same {
+            self.activate(selected.unwrap_or(0));
+        }
+    }
+}
+
+impl super::state::OverlayModalState {
+    /// Drops the open drop-down, and one still rolling up, as its page goes
+    /// (`FrontendAction::Page`): its control is not on the page that comes,
+    /// where an option picked from it would make a choice out of view. What
+    /// is still being listed for it (`OpenSelect::listing`) then only
+    /// changes what the list shows the next time it opens.
+    pub(in crate::frontend) fn drop_select(&mut self) {
+        self.select = None;
+        self.select_leaving = None;
+    }
 }
 
 /// The show/hide hotkey card's recording session.
@@ -82,76 +130,6 @@ pub(in crate::frontend) enum HotkeyMessage {
     Warning(Vec<&'static str>, String),
 }
 
-/// Shared control state: the settings scroller, busy
-/// cards, inline inputs, the open drop-down, toasts and stacked dialogs.
-#[derive(Default)]
-pub(in crate::frontend) struct UiState {
-    pub toasts: Vec<Toast>,
-    pub toast_seq: u64,
-    pub select: Option<OpenSelect>,
-    /// The drop-down list that just closed, fading out (`.menu.leaving`).
-    pub select_leaving: Option<(OpenSelect, Instant)>,
-    pub anchors: Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>,
-    /// A shown column dragged in the column dialog's order list, and the
-    /// places gliding there (`flip`).
-    pub order_drag: RefCell<Option<flip::Drag>>,
-    pub order_flips: flip::Flips,
-    /// Where a test's pointer gesture began (test control `pointer`).
-    pub gesture_origin: Cell<Option<Point<Pixels>>>,
-    pub focus: RefCell<HashMap<SharedString, FocusHandle>>,
-    /// Dialogs under the top one (`Desktop::modal`), bottom first.
-    pub below: Vec<dialogs::Modal>,
-    pub modal_seq: u64,
-    /// Dialogs that wait for the onboarding to close.
-    pub queued: Vec<(String, Value)>,
-    /// Settings page: measured width, the clicked section and smooth scrolling.
-    pub settings_width: Rc<Cell<Pixels>>,
-    pub settings_picked: bool,
-    pub settings_jump_wait: bool,
-    pub settings_scroll: Option<(Pixels, Pixels, Instant)>,
-    pub located: Option<(String, Instant)>,
-    pub focus_rule: Option<(String, Instant)>,
-    /// Cards running an action, and the errors they show.
-    pub busy: HashSet<String>,
-    pub errors: HashMap<String, String>,
-    /// File-lock searches started: each result fades in once and its list
-    /// starts at the top.
-    pub lock_searches: u64,
-    /// The start's administrator fallback was told, or there was none.
-    pub administrator_announced: bool,
-    pub inputs: HashMap<String, Entity<InputState>>,
-    pub input_subscriptions: Vec<Subscription>,
-    pub proxy_draft: Option<String>,
-    /// A number box's spin button while it is held.
-    pub spin: Option<Spin>,
-    /// The spin button half under the pointer: its setting and whether it is the up half.
-    pub spin_hover: Option<(&'static str, bool)>,
-    pub hotkey: HotkeyCard,
-    pub system_motion: Option<bool>,
-    pub ticks: u64,
-    pub icons: RefCell<super::process_icons::ProcessIcons>,
-    /// Measured heights of each dialog's body and footer, to size and place it.
-    pub dialog_parts: Rc<RefCell<HashMap<(u64, u8), Pixels>>>,
-    /// Where each shown dialog sits and the height it is drawn at.
-    pub dialog_frames: RefCell<HashMap<u64, dialogs::DialogFrame>>,
-    /// Segmented controls: where each one's selection was and is (x, width).
-    pub slides: Rc<RefCell<HashMap<SharedString, Slide>>>,
-    /// Link cards easing between rest, hover and press.
-    pub lifts: HashMap<&'static str, Lift>,
-    /// When each dialog was first drawn visible: its entrance runs from there,
-    /// not from a first frame that may take long to build.
-    pub dialog_shown: RefCell<HashMap<u64, Instant>>,
-    /// The top dialog fading out before it closes: its id, when it started and
-    /// whether it was cancelled (Escape or a press outside it).
-    pub dialog_leaving: Option<(u64, Instant, bool)>,
-    /// The narrowest search box: placeholder, text size and width (`Desktop::search_fit`).
-    pub search_fit: RefCell<Option<(String, Pixels, Pixels)>>,
-    /// How compact the toolbar is (`Desktop::fit_toolbar`).
-    pub toolbar_fit: RefCell<ToolbarFit>,
-    /// What the page navigation's selection mark was last placed for.
-    pub nav_mark: Cell<NavMark>,
-}
-
 /// The page navigation's selection mark glides to a newly chosen page; when
 /// the entries move for any other reason (the other position, the pane
 /// opening, a reflow) it is placed there at once, like the interface's
@@ -176,20 +154,23 @@ pub(in crate::frontend) struct Spin {
     pub repeat: Task<()>,
 }
 
-/// The toolbar's compact level and what it learned (the interface's
-/// `fitToolbar`): 1 hides the text of the buttons at the end, 2 the labels of
-/// the view modes, 3 moves the page's controls to a row of their own and 4
-/// the search box too. `need[level]` is the width the toolbar wanted when that
-/// level stopped fitting; it returns to the level once the window is as wide.
+/// The page bar's compact level and what it learned (the interface's
+/// `fitToolbar`): 1 turns the labelled choices into drop-downs, 2 moves the
+/// page's controls to a row of their own. `need[level]` is the room the bar
+/// wanted when that level stopped fitting; it returns to the level once it has
+/// that room.
 #[derive(Default)]
 pub(in crate::frontend) struct ToolbarFit {
-    /// What the levels were learned for (page, text, navigation, language,
-    /// update button); a change starts over from level 0.
+    /// What the levels are learned for (page, text, navigation, language and
+    /// the history page's "Latest").
     pub key: String,
     pub level: u8,
     pub need: [Pixels; 4],
-    /// The level the toolbar was last drawn at: its regions measure that one.
+    /// The level the bar was last drawn at: its regions measure that one.
     pub drawn: Option<u8>,
+    /// What the other keys' levels needed, kept for when they come back: a
+    /// page seen before draws at its level from its first frame.
+    pub learned: HashMap<String, [Pixels; 4]>,
 }
 
 /// A card that eases between rest, hover and press with live transforms
@@ -202,11 +183,10 @@ pub(in crate::frontend) struct Lift {
     /// Where they are heading: hovered, held down.
     pub hovered: bool,
     pub pressed: bool,
-    /// The card (raised by hover, pressed in), its hover face, its mark, the
+    /// The card (raised by hover, let down by a press), its hover face, the
     /// line along its top edge and its arrow (muted, and in its colour).
     pub card: LiveTransform,
     pub face: LiveTransform,
-    pub mark: LiveTransform,
     pub line: LiveTransform,
     pub arrow: LiveTransform,
     pub lit: LiveTransform,
@@ -274,78 +254,79 @@ fn remember(
     }
 }
 
-/// The privileged service's state in a few words (also used by the onboarding).
-pub(in crate::frontend) fn service_state(status: &Value) -> String {
-    if status.is_null() {
+/// The privileged service's state in a few words (also used by the
+/// onboarding); `None` while it is not known.
+pub(in crate::frontend) fn service_state(status: Option<&argus_service::ServiceStatus>) -> String {
+    use argus_service::ServiceState;
+    let Some(status) = status else {
         return label("settings.privilege.state.unknown");
-    }
-    let state = text(status, "state");
-    let key = match state {
-        "notInstalled" => "notInstalled",
-        "running" if boolean(status, "authorized") && status["error"].is_null() => {
+    };
+    let key = match status.state {
+        ServiceState::NotInstalled => "notInstalled",
+        ServiceState::Running if service_connected(status) => {
             return tr!(
                 "settings.privilege.state.connected",
-                version = text(status, "version")
+                version = status.version.as_deref().unwrap_or_default()
             );
         }
-        "running" if boolean(status, "incompatible") => "incompatible",
-        "running" => "unreachable",
-        "stopped" => "stopped",
-        "startPending" => "startPending",
-        "stopPending" => "stopPending",
-        _ => "unavailable",
+        ServiceState::Running if status.incompatible => "incompatible",
+        ServiceState::Running => "unreachable",
+        ServiceState::Stopped => "stopped",
+        ServiceState::StartPending => "startPending",
+        ServiceState::StopPending => "stopPending",
+        ServiceState::Broken => "broken",
+        ServiceState::DeletePending => "deletePending",
+        ServiceState::Unavailable => "unavailable",
     };
     label(&format!("settings.privilege.state.{key}"))
 }
 
 /// The service runs, answers and is ours.
-pub(in crate::frontend) fn service_connected(status: &Value) -> bool {
-    text(status, "state") == "running" && boolean(status, "authorized") && status["error"].is_null()
+pub(in crate::frontend) fn service_connected(status: &argus_service::ServiceStatus) -> bool {
+    status.state == argus_service::ServiceState::Running
+        && status.authorized
+        && status.error.is_none()
 }
 
 /// The colour without its transparency (surfaces drawn without blur).
-/// The app's mark, `size` across. `img` would rasterize the 1024-unit SVG at
-/// twice its own size and sample that texture down some forty times without
-/// mipmaps, breaking its edges into steps; this draws a raster made for the
-/// window's scale at exactly the size shown, on whole device pixels. Up to
-/// 32 px it draws the small mark (a bigger eye, heavier strokes), as the
+/// The app's mark, `size` across. `img` would rasterize the SVG at twice its
+/// own size and sample that texture down without mipmaps, breaking its edges
+/// into steps; this draws a raster made for the window's scale, on whole
+/// device pixels, from the source made for that size (`logo_source`), as the
 /// app's icons do (`scripts/icons.mjs`).
 pub(in crate::frontend) fn logo(size: f32) -> impl IntoElement {
     thread_local! {
-        static RASTERS: RefCell<HashMap<(bool, i32), Arc<RenderImage>>> = RefCell::default();
+        static RASTERS: RefCell<HashMap<i32, Arc<RenderImage>>> = RefCell::default();
     }
-    let small = size <= 32.;
-    let source: &'static [u8] = if small {
-        include_bytes!("../../../resources/icons/logo-small.svg")
-    } else {
-        include_bytes!("../../../resources/logo.svg")
-    };
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
             let scale = window.scale_factor();
             let pixels = (f32::from(bounds.size.width) * scale).round().max(1.) as i32;
+            let (source, drawn) = logo_source(pixels);
             let image = RASTERS.with(|rasters| {
-                if let Some(image) = rasters.borrow().get(&(small, pixels)) {
+                if let Some(image) = rasters.borrow().get(&drawn) {
                     return Some(image.clone());
                 }
                 let renderer = cx.svg_renderer();
                 let svg = renderer.parse_svg(source).ok()?;
-                let side = DevicePixels(pixels);
+                let side = DevicePixels(drawn);
                 let image = renderer
                     .render_parsed(&svg, SvgSize::ExactSize(gpui_kit::size(side, side)))
                     .ok()?;
-                rasters.borrow_mut().insert((small, pixels), image.clone());
+                rasters.borrow_mut().insert(drawn, image.clone());
                 Some(image)
             });
             let Some(image) = image else {
                 return;
             };
-            let side = px(pixels as f32 / scale);
+            // A smaller master sits in the middle, still on whole pixels.
+            let inset = px(((pixels - drawn) / 2) as f32 / scale);
+            let side = px(drawn as f32 / scale);
             let at = Bounds::new(
                 point(
-                    window.pixel_snap(bounds.origin.x),
-                    window.pixel_snap(bounds.origin.y),
+                    window.pixel_snap(bounds.origin.x) + inset,
+                    window.pixel_snap(bounds.origin.y) + inset,
                 ),
                 gpui_kit::size(side, side),
             );
@@ -354,6 +335,34 @@ pub(in crate::frontend) fn logo(size: f32) -> impl IntoElement {
     )
     .size(px(size))
     .flex_shrink_0()
+}
+
+/// The pixel masters of the logo, by size (`scripts/icons.mjs`).
+const LOGO_MASTERS: [(i32, &[u8]); 9] = [
+    (16, include_bytes!("../../../resources/icons/logo-16.svg")),
+    (20, include_bytes!("../../../resources/icons/logo-20.svg")),
+    (24, include_bytes!("../../../resources/icons/logo-24.svg")),
+    (30, include_bytes!("../../../resources/icons/logo-30.svg")),
+    (32, include_bytes!("../../../resources/icons/logo-32.svg")),
+    (36, include_bytes!("../../../resources/icons/logo-36.svg")),
+    (40, include_bytes!("../../../resources/icons/logo-40.svg")),
+    (42, include_bytes!("../../../resources/icons/logo-42.svg")),
+    (48, include_bytes!("../../../resources/icons/logo-48.svg")),
+];
+
+/// The logo for a raster `pixels` across, and the size to draw it: below
+/// 64 px the largest pixel master that fits (scaled, its dots would blur),
+/// centred in the rest; from 64 px the vector logo at full size.
+fn logo_source(pixels: i32) -> (&'static [u8], i32) {
+    if pixels >= 64 {
+        return (include_bytes!("../../../resources/logo.svg"), pixels);
+    }
+    let (size, source) = LOGO_MASTERS
+        .iter()
+        .rev()
+        .find(|(size, _)| *size <= pixels)
+        .unwrap_or(&LOGO_MASTERS[0]);
+    (source, *size)
 }
 
 pub(in crate::frontend) fn solid(color: Hsla) -> Hsla {
@@ -411,6 +420,7 @@ pub(in crate::frontend) enum Field {
     Boxed,
     /// The run dialog's command box (`.new-task-input > input`): 36 px with no
     /// face of its own; focused, the 2 px accent ring of `:focus-visible`.
+    #[allow(dead_code)]
     Bare,
 }
 
@@ -439,7 +449,35 @@ pub(in crate::frontend) fn placeholder(
         .text_size(theme::font(13.))
         .line_height(rems(1.25))
         .text_color(p.faint)
-        .child(text)
+        // The input under it is named by the same text: assistive technology
+        // would read it twice.
+        .child(Text::new_inaccessible(text))
+}
+
+/// The input element of every text box, with its context menu in the
+/// interface's language. The library's own menu reads a catalog that lacks
+/// most of these languages, so the items are built here, under the same rules:
+/// Cut and Copy need a selection, Cut and Paste a box that can change.
+pub(in crate::frontend) fn input(state: &Entity<InputState>) -> Input {
+    use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll};
+    let source = state.downgrade();
+    Input::new(state).context_menu(move |menu, _, cx| {
+        let Some(source) = source.upgrade() else {
+            return menu;
+        };
+        let capabilities = source.read(cx).context_menu_capabilities();
+        let editable = !capabilities.is_disabled() && !capabilities.is_readonly();
+        let copyable = capabilities.is_copyable();
+        menu.menu_with_disabled(
+            label("common.edit.cut"),
+            !(editable && copyable),
+            Box::new(Cut),
+        )
+        .menu_with_disabled(label("common.edit.copy"), !copyable, Box::new(Copy))
+        .menu_with_disabled(label("common.edit.paste"), !editable, Box::new(Paste))
+        .separator()
+        .menu(label("common.edit.selectAll"), Box::new(SelectAll))
+    })
 }
 
 /// Tooltip text size: the system's tooltip font, 9 pt at 96 dpi.
@@ -450,13 +488,29 @@ const TOOLTIP_SIZE: f32 = 12.;
 /// UI's ascent and descent, 1.33 em), as the system draws tooltip text.
 const TOOLTIP_LINE_HEIGHT: f32 = 4. / 3.;
 
+/// A hover hint as it shows: not at all while a context menu is open
+/// (`menus::in_the_way`).
+struct Hint(AnyView);
+
+impl Render for Hint {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if menus::in_the_way(cx) {
+            div().into_any_element()
+        } else {
+            self.0.clone().into_any_element()
+        }
+    }
+}
+
 /// A hover hint with one line of text.
 pub(in crate::frontend) fn tooltip(
     text: impl Into<SharedString>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
-    tooltip_text(gpui_kit::component::tooltip::Tooltip::new(text.into()), cx).build(window, cx)
+    let view =
+        tooltip_text(gpui_kit::component::tooltip::Tooltip::new(text.into())).build(window, cx);
+    cx.new(|_| Hint(view)).into()
 }
 
 /// A tooltip set in the system tooltip font. Tooltips are laid out apart
@@ -465,9 +519,8 @@ pub(in crate::frontend) fn tooltip(
 /// Japanese Yu Gothic UI.
 fn tooltip_text(
     tooltip: gpui_kit::component::tooltip::Tooltip,
-    cx: &App,
 ) -> gpui_kit::component::tooltip::Tooltip {
-    let (family, fallbacks) = theme::tooltip_font(cx);
+    let (family, fallbacks) = theme::tooltip_font();
     let mut tooltip = tooltip
         // Keep hover surfaces shadow-free: 904bc43 / 77251a2 avoid the
         // screen-only halo reported on NVIDIA composition over Mica.
@@ -490,7 +543,7 @@ pub(in crate::frontend) fn wrapping_tooltip(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
-    let (family, fallbacks) = theme::tooltip_font(cx);
+    let (family, fallbacks) = theme::tooltip_font();
     let mut tooltip_font = font(family);
     tooltip_font.fallbacks = Some(fallbacks);
     tooltip_font.features = theme::tabular();
@@ -512,13 +565,11 @@ pub(in crate::frontend) fn wrapping_tooltip(
                 .width
         })
         .fold(px(0.), Pixels::max);
-    tooltip_text(
-        gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
-            div().when(natural > max, |d| d.w(max)).child(text.clone())
-        }),
-        cx,
-    )
-    .build(window, cx)
+    let view = tooltip_text(gpui_kit::component::tooltip::Tooltip::element(
+        move |_, _| div().when(natural > max, |d| d.w(max)).child(text.clone()),
+    ))
+    .build(window, cx);
+    cx.new(|_| Hint(view)).into()
 }
 
 /// Lighter, like the interface's `filter: brightness(1.08)` on hover.
@@ -548,6 +599,9 @@ impl ButtonExt for gpui_kit::base::Button {
 
 /// How long a segmented control's selection takes to glide to another choice.
 const SLIDE: Duration = Duration::from_millis(250);
+/// A superseded drop-down at rest (`select_superseded`): as faded as a
+/// disabled control (`inert_dimmed`).
+const SUPERSEDED_OPACITY: f32 = 0.5;
 
 impl Desktop {
     /// A segmented control (`.segmented`): a layer-coloured track with a
@@ -557,13 +611,13 @@ impl Desktop {
     pub(in crate::frontend) fn segments(
         &self,
         id: impl Into<SharedString>,
-        choices: Vec<(String, Option<&str>, Action, bool)>,
+        choices: Vec<(String, Option<&str>, FrontendAction, bool)>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id: SharedString = id.into();
-        let p = self.palette;
+        let p = self.nav.palette;
         let selected = choices.iter().position(|choice| choice.3).unwrap_or(0);
-        let anchors = self.ui.anchors.clone();
+        let anchors = self.nav.anchors.clone();
         let item_key = |index: usize| SharedString::from(format!("seg:{id}:{index}"));
         let track_key = SharedString::from(format!("seg:{id}"));
         let geometry = {
@@ -577,8 +631,8 @@ impl Desktop {
             }
         };
         let (to, live) = {
-            let mut slides = self.ui.slides.borrow_mut();
-            let epoch = self.page_epoch;
+            let mut slides = self.nav.slides.borrow_mut();
+            let epoch = self.nav.page_epoch;
             let glide = SharedString::from(format!("seg-slide:{id}"));
             let slide = slides.entry(id.clone()).or_insert(Slide {
                 selected,
@@ -590,7 +644,7 @@ impl Desktop {
                 slide.epoch = epoch;
                 slide.live = None;
                 slide.selected = selected;
-                self.live_motions.stop(&glide);
+                self.charts.live_motions.stop(&glide);
             } else if slide.selected != selected {
                 slide.selected = selected;
                 slide.live = None;
@@ -605,9 +659,9 @@ impl Desktop {
                 {
                     let transform = LiveTransform::default();
                     let stepped = transform.clone();
-                    let slides = self.ui.slides.clone();
+                    let slides = self.nav.slides.clone();
                     let key = id.clone();
-                    self.live_motions.start(
+                    self.charts.live_motions.start(
                         glide,
                         SLIDE,
                         move |elapsed| {
@@ -676,7 +730,7 @@ impl Desktop {
                 .absolute()
                 .top(px(1.))
                 .bottom(px(1.))
-                .left(px(x))
+                .left_at(px(x))
                 .w(px(width + 2.))
                 .rounded(px(5.))
                 .border_1()
@@ -705,14 +759,22 @@ impl Desktop {
         for (index, (name, glyph, action, _)) in choices.into_iter().enumerate() {
             let chosen = index == selected;
             let icon_only = name.is_empty();
-            let accessible = if icon_only && let Action::View(mode) = &action {
-                label(&format!("shell.viewMode.{mode}.label"))
-            } else {
-                name.clone()
+            // The views of the two lists share the names of their modes.
+            let mode = match &action {
+                FrontendAction::View(mode) => Some(mode.as_str()),
+                FrontendAction::ConnectionView(mode) => Some(mode.as_str()),
+                _ => None,
+            };
+            let accessible = match mode {
+                Some(mode) if icon_only => label(&format!("shell.viewMode.{mode}.label")),
+                _ => name.clone(),
             };
             let color = if chosen { p.ink } else { p.muted };
             let hover = p.hover;
             let ink = p.ink;
+            let control = SharedString::from(format!("seg-{id}-{index}"));
+            // An option drawn as its icon alone names itself in a tooltip.
+            let tip = icon_only.then(|| accessible.clone());
             track = track.child(
                 gpui_kit::base::Button::new(ElementId::NamedInteger(
                     format!("seg-{id}").into(),
@@ -720,7 +782,7 @@ impl Desktop {
                 ))
                 .relative()
                 .h(px(26.))
-                .px(px(10.))
+                .px(px(if icon_only { 8. } else { 10. }))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -729,12 +791,19 @@ impl Desktop {
                 .text_size(theme::font(13.))
                 .whitespace_nowrap()
                 .text_color(color)
+                .when_some(tip, |b, tip| {
+                    b.tooltip(move |window, cx| tooltip(tip.clone(), window, cx))
+                })
                 // Before the first layout there is no pill yet: paint the choice itself.
                 .when(chosen && to.is_none(), |b| b.bg(p.control_checked))
                 .when(!chosen, |b| b.hover(move |s| s.bg(hover).text_color(ink)))
                 .role(Role::Tab)
                 .accessibility_label(accessible)
-                .when_some(glyph, |b, glyph| b.child(icon(glyph, color)))
+                .when_some(glyph, |b, glyph| {
+                    b.child(self.moving_icon(&control, glyph, Some(color), None))
+                        // Only an option that changes under the pointer draws again for it.
+                        .when(!chosen, |b| b.child(self.icon_probe(&control)))
+                })
                 .when(!icon_only, |b| b.child(name))
                 .on_prepaint(remember(
                     item_key(index),
@@ -742,7 +811,7 @@ impl Desktop {
                     Some(Drawn {
                         control: id.clone(),
                         track: track_key.clone(),
-                        slides: self.ui.slides.clone(),
+                        slides: self.nav.slides.clone(),
                         option: index,
                     }),
                 ))
@@ -756,9 +825,10 @@ impl Desktop {
     }
 
     /// A single-line text box drawn as the interface's (`field`), around
-    /// `input` (built by the caller from `state`, with its own font or
-    /// read-only state). `enabled` is false while the box is disabled: the
-    /// appearance stays unchanged except for the focus ring.
+    /// `input` (built by the caller from `state` with the [`input`] function,
+    /// with its own font or read-only state). `enabled` is false while the
+    /// box is disabled: the appearance stays unchanged except for the focus
+    /// ring.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::frontend) fn text_field(
         &self,
@@ -770,7 +840,7 @@ impl Desktop {
         window: &Window,
         cx: &App,
     ) -> Div {
-        let p = self.palette;
+        let p = self.nav.palette;
         let state = state.read(cx);
         let focused = enabled && state.focus_handle(cx).is_focused(window);
         let empty = state.value().is_empty();
@@ -863,7 +933,7 @@ impl Desktop {
         small: bool,
         glyph_size: Option<Pixels>,
     ) -> gpui_kit::base::Button {
-        let p = self.palette;
+        let p = self.nav.palette;
         let clear = p.background.opacity(0.);
         let (bg, fg, border) = match tone {
             Tone::Plain => (p.control_face, p.ink, p.stroke),
@@ -873,7 +943,7 @@ impl Desktop {
         };
         let icon_only = text.is_empty() && glyph.is_some() && glyph_size.is_none();
         let height = if small { px(24.) } else { px(32.) };
-        gpui_kit::base::Button::new(id)
+        gpui_kit::base::Button::new(id.clone())
             .relative()
             .h(height)
             .when(icon_only, |b| b.w(height))
@@ -901,7 +971,8 @@ impl Desktop {
             .when(tone == Tone::Plain, |b| b.child(control_edge(&p)))
             .accessibility_label(text.clone())
             .when_some(glyph, |b, name| {
-                b.child(icon(name, fg).when_some(glyph_size, |i, size| i.size(size)))
+                b.child(self.moving_icon(&id, name, Some(fg), glyph_size))
+                    .child(self.icon_probe(&id))
             })
             .when(!text.is_empty(), |b| b.child(text))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -909,8 +980,8 @@ impl Desktop {
 
     /// A persistent focus handle for a control drawn every frame.
     pub(in crate::frontend) fn focus_for(&self, id: &str, cx: &App) -> FocusHandle {
-        self.ui
-            .focus
+        self.nav
+            .widget_focus
             .borrow_mut()
             .entry(SharedString::from(id.to_owned()))
             .or_insert_with(|| cx.focus_handle())
@@ -931,7 +1002,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id: SharedString = id.into();
-        let p = self.palette;
+        let p = self.nav.palette;
         let offset = gpui_kit::base::motion::transition(
             (ElementId::Name(id.clone()), "thumb"),
             if value { 20f32 } else { 0. },
@@ -941,7 +1012,7 @@ impl Desktop {
         );
         let group: SharedString = format!("switch-{id}").into();
         let thumb = if value { p.on_accent } else { p.muted };
-        let anchors = self.ui.anchors.clone();
+        let anchors = self.nav.anchors.clone();
         let anchor_id = id.clone();
         div()
             .flex()
@@ -1028,7 +1099,7 @@ impl Desktop {
         off: bool,
         flash: f32,
     ) -> AnyElement {
-        let p = self.palette;
+        let p = self.nav.palette;
         let tint = move |rest: Hsla| {
             if flash > 0. {
                 rest.blend(p.accent.opacity(flash))
@@ -1036,7 +1107,7 @@ impl Desktop {
                 rest
             }
         };
-        div()
+        let caps = div()
             .flex()
             .items_center()
             .gap(px(4.))
@@ -1054,8 +1125,8 @@ impl Desktop {
                     .text_color(tint(if off { p.muted } else { p.ink }))
                     .whitespace_nowrap()
                     .child(key.clone())
-            }))
-            .into_any_element()
+            }));
+        physical(caps).into_any_element()
     }
 
     /// The indeterminate ring (`.spinner`): a faint track and an accent arc.
@@ -1111,7 +1182,7 @@ impl Desktop {
     /// A state pill (`.state-pill`): a raised capsule with a coloured dot, or a
     /// spinner while busy.
     pub(in crate::frontend) fn state_pill(&self, text: String, tone: &str) -> AnyElement {
-        let p = self.palette;
+        let p = self.nav.palette;
         let color = match tone {
             "ok" => p.network,
             "warn" => p.io,
@@ -1159,7 +1230,81 @@ impl Desktop {
         pick: impl Fn(&mut Desktop, usize, &mut Window, &mut Context<Desktop>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.select_with(id, name, options, selected, disabled, false, pick, cx)
+        self.select_with(
+            id, name, options, selected, disabled, false, false, None, pick, cx,
+        )
+    }
+
+    /// A drop-down for a setting that another one overrides for now:
+    /// `superseded`, it is faded as a disabled one is, but still opens and
+    /// takes a choice, which applies once the setting does again. It comes
+    /// up to full strength on hover and while open.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::frontend) fn select_superseded(
+        &self,
+        id: impl Into<SharedString>,
+        name: impl Into<SharedString>,
+        options: Vec<String>,
+        selected: Option<usize>,
+        superseded: bool,
+        pick: impl Fn(&mut Desktop, usize, &mut Window, &mut Context<Desktop>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.select_with(
+            id, name, options, selected, false, false, superseded, None, pick, cx,
+        )
+    }
+
+    /// Any other control of a setting that another one overrides for now,
+    /// as `select_superseded` draws a drop-down: faded while `superseded`,
+    /// at full strength under the pointer, and still taking a choice.
+    pub(in crate::frontend) fn superseded(
+        &self,
+        id: impl Into<SharedString>,
+        control: AnyElement,
+        superseded: bool,
+    ) -> AnyElement {
+        if !superseded {
+            return control;
+        }
+        let id: SharedString = id.into();
+        div()
+            .id(SharedString::from(format!("{id}-superseded")))
+            .opacity(SUPERSEDED_OPACITY)
+            .hover(|s| s.opacity(1.))
+            .child(control)
+            .into_any_element()
+    }
+
+    /// `select_superseded` for options that may change while the list is
+    /// closed: `opening` lists them again as it opens and holds it
+    /// (`OpenSelect::listing`) until they take the place of those shown
+    /// (`OpenSelect::relist`).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::frontend) fn select_relisted(
+        &self,
+        id: impl Into<SharedString>,
+        name: impl Into<SharedString>,
+        options: Vec<String>,
+        selected: Option<usize>,
+        superseded: bool,
+        opening: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
+        pick: impl Fn(&mut Desktop, usize, &mut Window, &mut Context<Desktop>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let opening: Handler = Rc::new(opening);
+        self.select_with(
+            id,
+            name,
+            options,
+            selected,
+            false,
+            false,
+            superseded,
+            Some(opening),
+            pick,
+            cx,
+        )
     }
 
     /// A drop-down inside a chart label (`.select.compact`): the label's size
@@ -1175,7 +1320,9 @@ impl Desktop {
         pick: impl Fn(&mut Desktop, usize, &mut Window, &mut Context<Desktop>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.select_with(id, name, options, selected, false, true, pick, cx)
+        self.select_with(
+            id, name, options, selected, false, true, false, None, pick, cx,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1187,40 +1334,29 @@ impl Desktop {
         selected: Option<usize>,
         disabled: bool,
         compact: bool,
+        superseded: bool,
+        opening: Option<Handler>,
         pick: impl Fn(&mut Desktop, usize, &mut Window, &mut Context<Desktop>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id: SharedString = id.into();
-        let p = self.palette;
-        let open = self.ui.select.as_ref().is_some_and(|s| s.id == id);
+        let p = self.nav.palette;
+        let open = self.overlay.select.as_ref().is_some_and(|s| s.id == id);
         let focus = self.focus_for(&id, cx);
         let pick: Pick = Rc::new(pick);
-        let anchors = self.ui.anchors.clone();
+        let anchors = self.nav.anchors.clone();
         let anchor_id = id.clone();
         let toggle: Handler = {
             let id = id.clone();
             let options = options.clone();
             Rc::new(move |this, window, cx| {
-                if this.ui.select.as_ref().is_some_and(|s| s.id == id) {
+                if this.overlay.select.as_ref().is_some_and(|s| s.id == id) {
                     this.close_select();
                 } else {
-                    let anchor = this
-                        .ui
-                        .anchors
-                        .borrow()
-                        .get(&id)
-                        .copied()
-                        .unwrap_or_default();
-                    this.ui.select = Some(OpenSelect {
-                        id: id.clone(),
-                        options: options.clone(),
-                        selected,
-                        active: selected.unwrap_or(0),
-                        anchor,
-                        pick: pick.clone(),
-                        opened: Instant::now(),
-                        scroll: ScrollHandle::new(),
-                    });
+                    this.open_select(id.clone(), options.clone(), selected, None, pick.clone());
+                    if let Some(opening) = &opening {
+                        opening(this, window, cx);
+                    }
                 }
                 window.refresh();
                 cx.notify();
@@ -1228,13 +1364,13 @@ impl Desktop {
         };
         let is_open = {
             let id = id.clone();
-            move |this: &Desktop| this.ui.select.as_ref().is_some_and(|s| s.id == id)
+            move |this: &Desktop| this.overlay.select.as_ref().is_some_and(|s| s.id == id)
         };
         let step =
             |this: &mut Desktop, delta: isize, window: &mut Window, cx: &mut Context<Desktop>| {
-                if let Some(open) = &mut this.ui.select {
+                if let Some(open) = &mut this.overlay.select {
                     let last = open.options.len().saturating_sub(1) as isize;
-                    open.active = (open.active as isize + delta).clamp(0, last) as usize;
+                    open.activate((open.active as isize + delta).clamp(0, last) as usize);
                     window.refresh();
                     cx.notify();
                 }
@@ -1250,7 +1386,11 @@ impl Desktop {
             .justify_start()
             .rounded(px(4.))
             .border_1()
-            .hover(move |s| s.bg(p.control_hover))
+            .hover(move |s| {
+                let s = s.bg(p.control_hover);
+                if superseded { s.opacity(1.) } else { s }
+            })
+            .when(superseded && !open, |b| b.opacity(SUPERSEDED_OPACITY))
             .map(|button| {
                 if compact {
                     button
@@ -1381,12 +1521,12 @@ impl Desktop {
                 if !is_open(this) {
                     return;
                 }
-                let Some(open) = &mut this.ui.select else {
+                let Some(open) = &mut this.overlay.select else {
                     return;
                 };
                 match event.keystroke.key.as_str() {
-                    "home" => open.active = 0,
-                    "end" => open.active = open.options.len().saturating_sub(1),
+                    "home" => open.activate(0),
+                    "end" => open.activate(open.options.len().saturating_sub(1)),
                     "tab" => this.close_select(),
                     _ => return,
                 }
@@ -1397,10 +1537,73 @@ impl Desktop {
             .into_any_element()
     }
 
+    /// Opens a drop-down's list at the control anchored as `id`: under it, or
+    /// over it where there is no room; at least as wide as the control.
+    pub(in crate::frontend) fn open_select(
+        &mut self,
+        id: impl Into<SharedString>,
+        options: Vec<String>,
+        selected: Option<usize>,
+        again: Option<usize>,
+        pick: Pick,
+    ) {
+        let id = id.into();
+        let anchor = self
+            .nav
+            .anchors
+            .borrow()
+            .get(&id)
+            .copied()
+            .unwrap_or_default();
+        let mut open = OpenSelect {
+            id,
+            options,
+            selected,
+            active: 0,
+            anchor,
+            pick,
+            opened: Instant::now(),
+            scroll: ScrollHandle::new(),
+            again,
+            listing: false,
+        };
+        open.activate(selected.unwrap_or(0));
+        self.overlay.select = Some(open);
+    }
+
+    /// The keys of an open drop-down whose control does not hold the focus
+    /// (one opened from a pill): what a combo box's own keys do.
+    pub(in crate::frontend) fn select_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(open) = &mut self.overlay.select else {
+            return false;
+        };
+        let last = open.options.len().saturating_sub(1);
+        match key {
+            "up" => open.activate(open.active.saturating_sub(1)),
+            "down" => open.activate((open.active + 1).min(last)),
+            "home" => open.activate(0),
+            "end" => open.activate(last),
+            "enter" | "space" => {
+                self.pick_select(None, window, cx);
+                return true;
+            }
+            "escape" | "tab" => self.close_select(),
+            _ => return false,
+        }
+        window.refresh();
+        cx.notify();
+        true
+    }
+
     /// Closes the open drop-down; its list fades out.
     pub(in crate::frontend) fn close_select(&mut self) {
-        if let Some(open) = self.ui.select.take() {
-            self.ui.select_leaving = Some((open, Instant::now()));
+        if let Some(open) = self.overlay.select.take() {
+            self.overlay.select_leaving = Some((open, Instant::now()));
         }
     }
 
@@ -1411,16 +1614,22 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(open) = self.ui.select.clone() else {
+        let Some(open) = self.overlay.select.clone() else {
             return;
         };
+        // An option listed before the list opened may name what is gone
+        // since: the list stays open until those listed again take its place.
+        if open.listing {
+            return;
+        }
         self.close_select();
         let index = index.unwrap_or(open.active);
-        let focus = self.ui.focus.borrow().get(&open.id).cloned();
+        let focus = self.nav.widget_focus.borrow().get(&open.id).cloned();
         if let Some(focus) = focus {
             focus.focus(window, cx);
         }
-        if Some(index) != open.selected && index < open.options.len() {
+        if (Some(index) != open.selected || Some(index) == open.again) && index < open.options.len()
+        {
             (open.pick)(self, index, window, cx);
         }
         window.refresh();
@@ -1437,28 +1646,28 @@ impl Desktop {
         const GAP: f32 = 4.;
         const MARGIN: f32 = 8.;
         let reduce = cx.reduce_motion();
-        let leaving = self
-            .ui
-            .select_leaving
-            .as_ref()
-            .filter(|(_, at)| !reduce && at.elapsed().as_secs_f32() < 0.083);
-        let interactive = self.ui.select.is_some();
-        let (open, opacity) = match (&self.ui.select, leaving) {
-            // Grows in over 167 ms, decelerating (`flyout-in`; its slight
-            // scale is left out).
-            (Some(open), _) => (
-                open,
-                if reduce {
-                    1.
-                } else {
-                    theme::ease_out((open.opened.elapsed().as_secs_f32() / 0.167).min(1.))
-                },
-            ),
-            // Fades out over 83 ms, linear (`fade-out`), without taking input.
-            (None, Some((open, at))) => (open, 1. - at.elapsed().as_secs_f32() / 0.083),
+        // The list unrolls from its control over 167 ms, decelerating, and a
+        // closed one rolls back up toward it over 83 ms, from as far as it had
+        // come, without taking input. Neither fades: see `menus::rolled`.
+        let unrolled = |open: &OpenSelect, at: Instant| {
+            if reduce {
+                1.
+            } else {
+                let elapsed = at.saturating_duration_since(open.opened).as_secs_f32();
+                theme::ease_out((elapsed / 0.167).min(1.))
+            }
+        };
+        let leaving = self.overlay.select_leaving.as_ref().and_then(|(open, at)| {
+            let left = 1. - at.elapsed().as_secs_f32() / 0.083;
+            (!reduce && left > 0.).then(|| (open, left * unrolled(open, *at)))
+        });
+        let interactive = self.overlay.select.is_some();
+        let (open, shown) = match (&self.overlay.select, leaving) {
+            (Some(open), _) => (open, unrolled(open, Instant::now())),
+            (None, Some((open, shown))) => (open, shown),
             (None, None) => return None,
         };
-        let p = self.palette;
+        let p = self.nav.palette;
         let viewport = window.viewport_size();
         let anchor = open.anchor;
         let below = f32::from(viewport.height - anchor.bottom()) - GAP - MARGIN;
@@ -1467,6 +1676,7 @@ impl Desktop {
         let up = below < wanted && above > below;
         let max_height = (if up { above } else { below }).max(ITEM * 3.);
         let height = wanted.min(max_height);
+        let scrolls = wanted > max_height;
         let top = if up {
             anchor.top() - px(GAP + height)
         } else {
@@ -1476,32 +1686,29 @@ impl Desktop {
             .left()
             .min(viewport.width - px(MARGIN) - anchor.size.width)
             .max(px(MARGIN));
-        if opacity < 1. {
+        if shown < 1. {
             window.request_animation_frame();
         }
         let list = div()
             .id("select-list")
             .track_scroll(&open.scroll)
             .when(interactive, |d| d.occlude())
-            .absolute()
-            .left(left)
-            .top(top)
             .min_w(anchor.size.width)
             .max_h(px(max_height))
             .overflow_y_scroll()
             .p(px(4.))
-            // The gutter is kept (`scrollbar-gutter: stable`).
-            .pr(px(4. + scrollbar::SIZE))
+            // The gutter is kept while the list scrolls (`scrollbar-gutter:
+            // stable`); one that fits leaves no room on the right.
+            .pr(px(4. + if scrolls { scrollbar::SIZE } else { 0. }))
             .border_1()
             .border_color(p.stroke_strong)
             .rounded(px(8.))
             // No shadow, as the interface's menus and lists (window.md); opaque,
             // to keep the flyout readable over other content.
             .bg(solid(p.flyout))
-            .opacity(opacity)
             .text_size(theme::font(13.))
             .text_color(p.ink)
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .children(open.options.iter().enumerate().map(|(index, option)| {
                 let selected = Some(index) == open.selected;
                 div()
@@ -1529,7 +1736,7 @@ impl Desktop {
                     })
                     .child(option.clone())
                     .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, window, cx| {
-                        if let Some(open) = &mut this.ui.select
+                        if let Some(open) = &mut this.overlay.select
                             && open.active != index
                         {
                             open.active = index;
@@ -1542,6 +1749,23 @@ impl Desktop {
                     }))
             }))
             .child(scrollbar::scrollbar("select-scrollbar", &open.scroll, p.dark).border(1.));
+        let list = if shown < 1. {
+            // As much of the list as has unrolled, or is left, from the edge
+            // at its control (the bottom of a list above it), the list drawn
+            // where it stands open.
+            let clip = px(height * shown);
+            let hidden = if up { px(height) - clip } else { px(0.) };
+            div()
+                .absolute()
+                .left_at(left)
+                .top(top + hidden)
+                .h(clip)
+                .overflow_hidden()
+                .child(list.mt(px(-f32::from(hidden))))
+                .into_any_element()
+        } else {
+            list.absolute().left_at(left).top(top).into_any_element()
+        };
         Some(
             deferred(
                 anchored().position(point(px(0.), px(0.))).child(
@@ -1558,7 +1782,7 @@ impl Desktop {
                                 cx.notify();
                             }),
                         )
-                        .on_scroll_wheel(cx.listener(|this, _, window, cx| {
+                        .on_scroll(cx.listener(|this, _, window, cx| {
                             this.close_select();
                             window.refresh();
                             cx.notify();
@@ -1589,11 +1813,11 @@ impl Desktop {
             .flex_col()
             .child(content);
         if !self.page_entering(cx) {
-            self.page_shift.set(Point::default());
+            self.charts.page_shift.set(Point::default());
             return element.into_any_element();
         }
         // Frames that only measure layout are not presented: the slide waits.
-        let unseen = self.page_unseen.clone();
+        let unseen = self.nav.page_unseen.clone();
         let element = element.child(
             canvas(
                 move |_, window, _| {
@@ -1607,18 +1831,22 @@ impl Desktop {
             .size_0(),
         );
         let progress = theme::ease_enter(
-            (self.page_switched.elapsed().as_secs_f32() / PAGE_ENTER.as_secs_f32()).min(1.),
+            (self.nav.page_switched.elapsed().as_secs_f32() / PAGE_ENTER.as_secs_f32()).min(1.),
         );
         window.request_animation_frame();
-        let shift = (1. - progress) * self.page_direction;
-        let offset = if self.nav_top {
+        let shift = (1. - progress) * self.nav.page_direction;
+        let offset = if self.navigation_at_top(window) {
             point(px(shift * 32.), px(0.))
         } else {
             point(px(0.), px(shift * 24.))
         };
         let offset = window.pixel_snap_point(offset);
-        self.page_shift.set(offset);
-        super::shift::shifted(element, offset, 1.).into_any_element()
+        self.charts.page_shift.set(offset);
+        // On whole device pixels and at full opacity, each frame only moves
+        // the page: the renderer copies it from the last frame.
+        super::shift::shifted(element, offset, 1.)
+            .reports_motion(PAGE_MOTION)
+            .into_any_element()
     }
     /// Starts the page's slide again after each frame until the entering page
     /// has been presented, and once more after that frame. Its first frame
@@ -1627,8 +1855,8 @@ impl Desktop {
     /// before anything showed, and the page jumped halfway in.
     pub(in crate::frontend) fn hold_entrance(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.on_next_frame(window, |this, window, cx| {
-            this.page_switched = Instant::now();
-            if this.page_unseen.replace(false) {
+            this.nav.page_switched = Instant::now();
+            if this.nav.page_unseen.replace(false) {
                 this.hold_entrance(window, cx);
             }
         });
@@ -1636,14 +1864,18 @@ impl Desktop {
     /// Whether the page is still entering after a page change.
     pub(in crate::frontend) fn page_entering(&self, cx: &App) -> bool {
         !cx.reduce_motion()
-            && self.page_direction != 0.
-            && self.page_switched.elapsed() < PAGE_ENTER
+            && self.nav.page_direction != 0.
+            && self.nav.page_switched.elapsed() < PAGE_ENTER
     }
 }
 
 /// How long a page takes to enter after a page change, as long as the
 /// navigation's selection takes to glide to its tab (`theme::ease_enter`).
 pub(in crate::frontend) const PAGE_ENTER: Duration = Duration::from_millis(250);
+
+/// The id the entering page reports its slide under: scroll containers use
+/// the address of their state, which is never 1.
+const PAGE_MOTION: usize = 1;
 
 /// The shadow of dialogs (`--shadow-flyout`); the interface's menus, lists and
 /// toasts have none.
@@ -1664,4 +1896,67 @@ pub(in crate::frontend) fn flyout_shadow(dark: bool) -> Vec<BoxShadow> {
             inset: false,
         },
     ]
+}
+
+#[cfg(test)]
+mod select_tests {
+    use super::OpenSelect;
+    use gpui_test::{
+        AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+        StatefulInteractiveElement, Styled, TestAppContext, Window, div, px,
+    };
+    use std::{rc::Rc, time::Instant};
+
+    struct Options(ScrollHandle);
+
+    impl Render for Options {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("options")
+                    .w(px(100.))
+                    .h(px(96.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .children((0..9).map(|_| div().h(px(32.)))),
+            )
+        }
+    }
+
+    #[test]
+    fn active_option_scrolls_into_view_on_open_and_keyboard_moves() {
+        let mut cx = TestAppContext::single();
+        let mut open = OpenSelect {
+            id: "select".into(),
+            options: (0..9).map(|i| i.to_string()).collect(),
+            selected: Some(8),
+            active: 0,
+            anchor: Default::default(),
+            pick: Rc::new(|_, _, _, _| {}),
+            opened: Instant::now(),
+            scroll: ScrollHandle::new(),
+            again: None,
+            listing: false,
+        };
+        open.activate(8);
+        let window = cx.add_window(|_, _| Options(open.scroll.clone()));
+        let mut check = |open: &OpenSelect| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            let item = open.scroll.bounds_for_item(open.active).unwrap();
+            let view = open.scroll.bounds();
+            let offset = open.scroll.offset().y;
+            assert!(item.top() + offset >= view.top() && item.bottom() + offset <= view.bottom());
+        };
+        check(&open);
+        open.activate(0);
+        check(&open);
+        for i in 1..9 {
+            open.activate(i);
+            check(&open);
+        }
+    }
 }

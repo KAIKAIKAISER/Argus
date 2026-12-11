@@ -12,6 +12,7 @@
     "startup": "Startup",
     "network": "Connections",
     "history": "History",
+    "components": "Components",
     "settings": "Settings",
     "about": "About"
   },
@@ -49,13 +50,31 @@
   },
   "pause": "Pause updates",
   "resume": "Resume updates",
-  "fileLock": {
-    "title": "Find what's using a file (or drop files onto the window)",
-    "label": "Find processes using a file"
+  "window": {
+    "onTop": "Always on top",
+    "onTopOff": "Turn off always on top"
+  },
+  "more": {
+    "label": "More actions",
+    "runTask": "Run new task…",
+    "fileLock": "Find processes using a file…",
+    "fileLockDetail": "Or drop files",
+    "exportCsv": "Export current page as CSV…",
+    "csvFile": "CSV files",
+    "csvSaved": "CSV file exported.",
+    "csvFailed": "Could not save the CSV file. Check that the folder is writable and the file is not in use.",
+    "csvRows": {
+      "one": "{count} row",
+      "other": "{count} rows"
+    }
   },
   "details": {
     "label": "Details pane",
-    "mode": { "open": "Always show", "auto": "Show when a process is selected", "closed": "Hide" },
+    "mode": {
+      "open": "Always show",
+      "auto": "Show when a process is selected",
+      "closed": "Hide"
+    },
     "current": "Details pane: {mode}",
     "next": "Click for “{mode}”; right-click to choose"
   },
@@ -80,11 +99,31 @@
     "cached": "Cached",
     "pagedPool": "Paged pool",
     "uptime": "Up time",
-    "orderHeld": "Sorting paused while the pointer is over the list",
-    "orderHeldHint": "Rows re-sort once the pointer leaves the list",
+    "orderHeld": "Sorting paused",
+    "orderHeldHint": "The pointer is over the process list: rows keep their places while readings update, and re-sort once the pointer leaves the list.",
     "paused": "Updates paused",
+    "holdHint": "Hold Ctrl on the Processes or Performance page to pause briefly",
     "interval": "Updates every {seconds} s",
     "version": "v{version}",
-    "versionHint": "Argus {version} · {channel}\nClick to see what’s new in this version; right-click to copy the version number"
+    "versionHint": "Argus {version} · {build}\nClick to see what’s new in this version; right-click to copy the version number"
+  },
+  "star": {
+    "title": "Star Argus on GitHub",
+    "body": "Argus is free and open source. A star on GitHub helps more people find it and keeps development going.",
+    "open": "Star on GitHub",
+    "quiet": "Don't remind me",
+    "off": "Star reminder turned off. It can be turned on again in Settings.",
+    "settings": "Open Settings"
+  },
+  "portable": {
+    "title": "This is the portable version",
+    "body": "It has no in-app updates, no Start menu shortcut or uninstall entry, and doesn't update the privileged service or Task Manager replacement along with Argus. The installed version is recommended for everyday use; current settings and history are kept.",
+    "website": "Download from the website",
+    "github": "Download from GitHub"
+  },
+  "pickWindow": {
+    "label": "Find window’s process",
+    "hint": "Press and drag onto a window, then release to locate its process",
+    "dragNotice": "Press and drag the crosshair onto a target window, then release to locate its process."
   }
 }

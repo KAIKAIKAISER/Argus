@@ -1,150 +1,42 @@
 //! ATA/SCSI health cards and raw attributes, with model-specific SSD readings.
 use super::*;
 
-fn raw_hex(value: &Value) -> String {
-    let Some(bytes) = value.as_array().filter(|bytes| bytes.len() == 6) else {
-        return missing();
-    };
-    let Some(bytes) = bytes
-        .iter()
-        .map(|byte| byte.as_u64().filter(|byte| *byte <= 255))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return missing();
-    };
-    format!(
-        "0x{}",
-        bytes
-            .iter()
-            .rev()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<String>()
-    )
-}
-
-fn ata_name(id: u64, details: &Value) -> String {
-    if let Some(source) = values(&details["ataHealth"]["attributes"])
-        .iter()
-        .find(|source| source["id"].as_u64() == Some(id))
-    {
-        let key = match text(source, "metric") {
-            "remainingLife" => "performance.disk.ata.lifeIndicator",
-            "availableSpare" => "performance.disk.spare",
-            "hostRead" => "performance.disk.totalRead",
-            "hostWritten" => "performance.disk.totalWritten",
-            "powerOnHours" => "performance.disk.powerOnHours",
-            "powerCycles" => "performance.disk.powerCycles",
-            "unsafeShutdowns" => "performance.disk.unsafeShutdowns",
-            "uncorrectableErrors" => "performance.disk.uncorrectableErrors",
-            "temperature" => "performance.disk.ata.temperature",
-            "startStopCount" => "performance.disk.ata.startStop",
-            "loadCycleCount" => "performance.disk.ata.loadCycles",
-            "reallocatedSectors" => "performance.disk.ata.reallocated",
-            "pendingSectors" => "performance.disk.ata.pending",
-            "offlineUncorrectable" => "performance.disk.ata.offlineUncorrectable",
-            "interfaceCrcErrors" => "performance.disk.ata.crc",
-            _ => "performance.disk.ata.vendor",
-        };
-        return label(key);
-    }
-    let key = match id {
-        1 => "readErrors",
-        3 => "spinUp",
-        4 => "startStop",
-        5 => "reallocated",
-        7 => "seekErrors",
-        9 => "powerOn",
-        10 => "spinRetry",
-        12 => "powerCycles",
-        184 => "endToEnd",
-        187 => "uncorrectable",
-        188 => "timeout",
-        190 => "airflow",
-        191 => "shock",
-        192 => "retract",
-        193 => "loadCycles",
-        194 => "temperature",
-        196 => "reallocationEvents",
-        197 => "pending",
-        198 => "offlineUncorrectable",
-        199 => "crc",
-        _ => "vendor",
-    };
-    label(&format!("performance.disk.ata.{key}"))
-}
-
-fn assess_legacy(health: &Value, summary: &Value) -> (&'static str, Vec<&'static str>) {
-    let mut reasons = Vec::new();
-    let spare_low = summary["availableSparePercent"]
-        .as_u64()
-        .zip(summary["spareThresholdPercent"].as_u64())
-        .is_some_and(|(spare, threshold)| spare < threshold);
-    if spare_low {
-        reasons.push("spare");
-    }
-    if summary["remainingLifePercent"]
-        .as_u64()
-        .is_some_and(|life| life <= WORN_PERCENT)
-    {
-        reasons.push("worn");
-    }
-    if counter(&summary["uncorrectableErrors"]).is_some_and(|count| count > 0.) {
-        reasons.push("uncorrectableErrors");
-    }
-    for (field, reason) in [
-        ("reallocatedSectors", "reallocated"),
-        ("pendingSectors", "pending"),
-        ("offlineUncorrectable", "offlineUncorrectable"),
-    ] {
-        if counter(&summary[field]).is_some_and(|count| count > 0.) {
-            reasons.push(reason);
-        }
-    }
-    let state = if health["predictFailure"].as_bool() == Some(true) || spare_low {
-        "bad"
-    } else if !reasons.is_empty() {
-        "caution"
-    } else if health["predictFailure"].as_bool() == Some(false) {
-        "good"
-    } else {
-        "unknown"
-    };
-    (state, reasons)
-}
-
-fn source(health: &Value) -> String {
-    let key = match text(health, "source") {
-        "ata" => "ata",
-        "sat" => "sat",
-        "scsi" => "scsi",
-        _ => "windows",
-    };
-    label(&format!("performance.disk.sources.{key}"))
+/// What a figure of the summary counts.
+#[derive(Clone, Copy)]
+enum Counts {
+    Bytes,
+    Hours,
+    Times,
 }
 
 impl Desktop {
     pub(super) fn disk_legacy_health(
         &self,
-        disk: &Value,
-        details: &Value,
+        disk: &argus_core::hardware::DiskStats,
+        details: &DiskDetails,
+        health: &SmartHealth,
         read_at: Option<String>,
         width: f32,
     ) -> AnyElement {
-        let health = &details["smartHealth"];
-        let summary = &details["ataHealth"];
+        let summary = details.ata_health.as_ref();
         let (status, reasons) = assess_legacy(health, summary);
-        let p = self.palette;
+        let p = self.nav.palette;
         let color = match status {
             "bad" => Condition::Bad.color(p),
             "caution" => Condition::Caution.color(p),
             "good" => Condition::Good.color(p),
             _ => p.muted,
         };
-        let temperature = disk["temperature"]
-            .as_f64()
+        let temperature = disk
+            .temperature
+            .map(f64::from)
             .filter(|value| *value != 0.)
-            .or_else(|| health["temperatureCelsius"].as_f64())
-            .or_else(|| summary["temperatureCelsius"].as_f64());
+            .or_else(|| health.temperature_celsius.map(f64::from))
+            .or_else(|| {
+                summary
+                    .and_then(|summary| summary.temperature_celsius)
+                    .map(f64::from)
+            });
         let state = self
             .sensor_reading(
                 label("common.status"),
@@ -153,10 +45,10 @@ impl Desktop {
             )
             .text_color(color)
             .into_any_element();
-        let state = if let Some(life) = summary["remainingLifePercent"].as_u64() {
+        let state = if let Some(life) = summary.and_then(|summary| summary.remaining_life_percent) {
             self.disk_tile(
                 state,
-                self.disk_meter(life as f64 / 100., None, color),
+                self.disk_meter(f64::from(life) / 100., None, color),
                 Some(tr!("performance.disk.lifeLeft", percent = life)),
                 None,
             )
@@ -174,15 +66,15 @@ impl Desktop {
             )
             .into_any_element(),
         ];
-        if let Some(spare) = summary["availableSparePercent"].as_u64() {
-            let threshold = summary["spareThresholdPercent"].as_u64();
+        if let Some(spare) = summary.and_then(|summary| summary.available_spare_percent) {
+            let threshold = summary.and_then(|summary| summary.spare_threshold_percent);
             readings.push(
                 self.disk_tile(
                     self.sensor_reading(label("performance.disk.spare"), spare.to_string(), "%")
                         .into_any_element(),
                     self.disk_meter(
-                        spare as f64 / 100.,
-                        threshold.map(|value| value as f64 / 100.),
+                        f64::from(spare) / 100.,
+                        threshold.map(|value| f64::from(value) / 100.),
                         if threshold.is_some_and(|threshold| spare < threshold) {
                             p.danger
                         } else {
@@ -209,46 +101,56 @@ impl Desktop {
         if !reasons.is_empty() {
             body = body.child(div().text_color(color).child(reason_list(&reasons)));
         }
-        if summary.is_object() {
-            let rotational = boolean(summary, "rotational");
+        if let Some(summary) = summary {
+            let rotational = summary.rotational;
             let fields = if rotational {
                 vec![
-                    ("powerOnHours", "powerOnHours", Some("hours")),
-                    ("powerCycles", "powerCycles", None),
-                    ("startStopCount", "ata.startStop", None),
-                    ("loadCycleCount", "ata.loadCycles", None),
-                    ("reallocatedSectors", "ata.reallocated", None),
-                    ("pendingSectors", "ata.pending", None),
-                    ("offlineUncorrectable", "ata.offlineUncorrectable", None),
-                    ("interfaceCrcErrors", "ata.crc", None),
-                    ("hostReadBytes", "totalRead", None),
-                    ("hostWrittenBytes", "totalWritten", None),
+                    (summary.power_on_hours, "powerOnHours", Counts::Hours),
+                    (summary.power_cycles, "powerCycles", Counts::Times),
+                    (summary.start_stop_count, "ata.startStop", Counts::Times),
+                    (summary.load_cycle_count, "ata.loadCycles", Counts::Times),
+                    (
+                        summary.reallocated_sectors,
+                        "ata.reallocated",
+                        Counts::Times,
+                    ),
+                    (summary.pending_sectors, "ata.pending", Counts::Times),
+                    (
+                        summary.offline_uncorrectable,
+                        "ata.offlineUncorrectable",
+                        Counts::Times,
+                    ),
+                    (summary.interface_crc_errors, "ata.crc", Counts::Times),
+                    (summary.host_read_bytes, "totalRead", Counts::Bytes),
+                    (summary.host_written_bytes, "totalWritten", Counts::Bytes),
                 ]
             } else {
                 vec![
-                    ("hostReadBytes", "totalRead", None),
-                    ("hostWrittenBytes", "totalWritten", None),
-                    ("powerOnHours", "powerOnHours", Some("hours")),
-                    ("powerCycles", "powerCycles", None),
-                    ("unsafeShutdowns", "unsafeShutdowns", None),
-                    ("uncorrectableErrors", "uncorrectableErrors", None),
+                    (summary.host_read_bytes, "totalRead", Counts::Bytes),
+                    (summary.host_written_bytes, "totalWritten", Counts::Bytes),
+                    (summary.power_on_hours, "powerOnHours", Counts::Hours),
+                    (summary.power_cycles, "powerCycles", Counts::Times),
+                    (summary.unsafe_shutdowns, "unsafeShutdowns", Counts::Times),
+                    (
+                        summary.uncorrectable_errors,
+                        "uncorrectableErrors",
+                        Counts::Times,
+                    ),
                 ]
             };
             let readings = fields
                 .into_iter()
-                .filter(|(field, _, _)| !rotational || !summary[*field].is_null())
-                .map(|(field, title, unit)| {
-                    let (value, unit) = if field.ends_with("Bytes") {
-                        split(
-                            counter(&summary[field])
-                                .map(fmt_capacity)
+                .filter(|(figure, _, _)| !rotational || figure.is_some())
+                .map(|(figure, title, counts)| {
+                    let count = || grouped_known(figure.map(|figure| figure.0));
+                    let (value, unit) = match counts {
+                        Counts::Bytes => split(
+                            figure
+                                .map(|figure| fmt_capacity(counter(figure)))
                                 .unwrap_or_else(missing),
-                        )
-                    } else {
-                        (
-                            grouped(&summary[field]),
-                            unit.map(|unit| label(&format!("performance.disk.unit.{unit}"))),
-                        )
+                        ),
+                        Counts::Hours => (count(), Some(label("performance.disk.unit.hours"))),
+                        Counts::Times => (count(), None),
                     };
                     self.sensor_reading(
                         label(&format!("performance.disk.{title}")),
@@ -266,131 +168,140 @@ impl Desktop {
                     .child(self.reading_grid(readings, width)),
             );
         }
-        if let Some(asc) = health["scsiAsc"].as_u64().filter(|asc| *asc != 0) {
+        if let Some(asc) = health.scsi_asc.filter(|asc| *asc != 0) {
             body = body.child(div().text_color(p.danger).child(tr!(
                 "performance.disk.scsi.sense",
                 asc = format!("{asc:02X}"),
-                ascq = format!("{:02X}", health["scsiAscq"].as_u64().unwrap_or(0))
+                ascq = format!("{:02X}", health.scsi_ascq.unwrap_or(0))
             )));
         }
-        if let Some(limit) = health["temperatureLimitCelsius"].as_f64() {
+        if let Some(limit) = health.temperature_limit_celsius.map(f64::from) {
             body = body.child(
                 div()
                     .text_color(p.muted)
                     .child(tr!("performance.disk.warningAt", value = limit.round())),
             );
         }
-        if let Some(status) = values(&details["queries"])
-            .iter()
-            .find(|status| text(status, "query") == "service" && text(status, "state") != "ready")
-        {
+        if let Some(status) = details.queries.iter().find(|status| {
+            status.query == DiskQuery::Service && status.state != DiskQueryState::Ready
+        }) {
             body = body.child(self.disk_note(
                 label(&format!(
                     "performance.disk.healthMissing.{}",
-                    text(status, "state")
+                    status.state.as_str()
                 )),
-                status,
+                Some(status),
             ));
         }
         self.card(
             label("performance.disk.health"),
-            Some(source(health)),
+            Some(source(health.source)),
             read_at,
             status == "bad",
             body,
         )
     }
 
-    pub(super) fn disk_legacy_attributes(&self, details: &Value) -> Vec<AnyElement> {
-        let health = &details["smartHealth"];
-        let p = self.palette;
+    /// The raw attributes as a table, split into several side by side where
+    /// they fit, and the SCSI log counters.
+    pub(super) fn disk_legacy_attributes(
+        &self,
+        details: &DiskDetails,
+        health: &SmartHealth,
+        width: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = self.nav.palette;
         let mut cards = Vec::new();
-        let attributes = values(&health["attributes"]);
+        let attributes = &health.attributes;
         if !attributes.is_empty() {
-            let numbers = |current: String, worst: String, threshold: String, raw: String| {
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .gap(px(8.))
-                    .children(
-                        [current, worst, threshold]
-                            .into_iter()
-                            .map(|value| div().w(theme::font(64.)).text_right().child(value)),
+            let size = theme::font(12.);
+            let name_head = label("performance.disk.column.attribute");
+            let heads = ["current", "worst", "threshold", "raw"]
+                .map(|column| label(&format!("performance.disk.column.{column}")));
+            let rows = attributes
+                .iter()
+                .map(|attribute| {
+                    let id = attribute.id;
+                    (
+                        format!("{id:02X}  {}", ata_name(id, details.ata_health.as_ref())),
+                        [
+                            grouped(attribute.current),
+                            grouped(attribute.worst),
+                            grouped_known(attribute.threshold),
+                            raw_bytes(&attribute.raw, self.perf.disk_raw_hex),
+                        ],
+                        attribute.failing,
                     )
-                    .child(div().w(px(120.)).text_right().child(raw))
-            };
-            let mut body = div().flex().flex_col().text_size(theme::font(12.)).child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .pb(px(8.))
-                    .text_color(p.muted)
-                    .child(
-                        div()
-                            .min_w(px(160.))
-                            .flex_1()
-                            .child(label("performance.disk.column.attribute")),
-                    )
-                    .child(numbers(
-                        label("performance.disk.column.current"),
-                        label("performance.disk.column.worst"),
-                        label("performance.disk.column.threshold"),
-                        label("performance.disk.column.raw"),
-                    )),
-            );
-            for attribute in attributes {
-                let id = attribute["id"].as_u64().unwrap_or(0);
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.))
-                        .py(px(7.))
-                        .border_t_1()
-                        .border_color(p.stroke)
-                        .when(boolean(attribute, "failing"), |d| d.text_color(p.danger))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(160.))
-                                .child(format!("{id:02X}  {}", ata_name(id, details))),
+                })
+                .collect::<Vec<_>>();
+            let plain = FontWeight::NORMAL;
+            let names = rows.iter().map(|(name, ..)| name.as_str());
+            let name = widest(names.chain([name_head.as_str()]), size, plain, window, cx);
+            let cells: [f32; 4] = std::array::from_fn(|index| {
+                let column = rows.iter().map(|(_, cells, _)| cells[index].as_str());
+                widest(
+                    column.chain([heads[index].as_str()]),
+                    size,
+                    plain,
+                    window,
+                    cx,
+                )
+            });
+            let most = (rows.len() / SPLIT_ROWS).clamp(1, SPLIT_TABLES);
+            let sheet = Sheet::fit(width, name, &cells, most);
+            let cell = |text: &str| div().child(text.to_owned()).into_any_element();
+            let tables = rows
+                .chunks(rows.len().div_ceil(sheet.tables))
+                .map(|rows| {
+                    let head = self
+                        .table_row(
+                            &sheet,
+                            cell(&name_head),
+                            heads.iter().map(|head| cell(head)).collect(),
+                            false,
                         )
-                        .child(numbers(
-                            grouped(&attribute["current"]),
-                            grouped(&attribute["worst"]),
-                            grouped(&attribute["threshold"]),
-                            raw_hex(&attribute["raw"]),
-                        )),
-                );
-            }
-            cards.push(self.card(
+                        .text_color(p.muted)
+                        .pt(px(0.));
+                    self.table_lane(&sheet)
+                        .child(head)
+                        .children(rows.iter().map(|(name, figures, failing)| {
+                            self.table_row(
+                                &sheet,
+                                cell(name),
+                                figures.iter().map(|figure| cell(figure)).collect(),
+                                true,
+                            )
+                            .when(*failing, |d| d.text_color(p.danger))
+                        }))
+                })
+                .collect();
+            let body = self.table_lanes(tables).text_size(size);
+            cards.push(self.card_with_control(
                 label("performance.disk.smart"),
-                Some(source(health)),
-                None,
-                false,
+                Some(source(health.source)),
+                self.disk_raw_switch(cx),
                 body,
             ));
         }
-        let counters = values(&health["counters"]);
+        let counters = &health.counters;
         if !counters.is_empty() {
             let rows = counters
                 .iter()
-                .map(|counter| {
-                    let operation = label(if boolean(counter, "write") {
+                .map(|logged| {
+                    let operation = label(if logged.write {
                         "performance.disk.scsi.write"
                     } else {
                         "performance.disk.scsi.read"
                     });
-                    let key = match counter["parameter"].as_u64() {
-                        Some(0) => "fast",
-                        Some(1) => "delayed",
-                        Some(2) => "retry",
-                        Some(3) => "corrected",
-                        Some(4) => "corrections",
-                        Some(5) => "processedBytes",
+                    let key = match logged.parameter {
+                        0 => "fast",
+                        1 => "delayed",
+                        2 => "retry",
+                        3 => "corrected",
+                        4 => "corrections",
+                        5 => "processedBytes",
                         _ => "uncorrected",
                     };
                     (
@@ -398,95 +309,18 @@ impl Desktop {
                             "{operation} · {}",
                             label(&format!("performance.disk.scsi.{key}"))
                         ),
-                        div().child(grouped(&counter["value"])).into_any_element(),
+                        div().child(grouped(logged.value)).into_any_element(),
                     )
                 })
                 .collect();
             cards.push(self.card(
                 label("performance.disk.scsi.counters"),
-                Some(source(health)),
+                Some(source(health.source)),
                 None,
                 false,
                 self.info_list(rows),
             ));
         }
         cards
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{assess_legacy, raw_hex};
-    use serde_json::json;
-    #[test]
-    fn raw_bytes_keep_all_six_bytes_and_leading_zeroes() {
-        assert_eq!(raw_hex(&json!([1, 2, 3, 4, 0, 0])), "0x000004030201");
-        assert_eq!(
-            raw_hex(&json!([255, 255, 255, 255, 255, 255])),
-            "0xFFFFFFFFFFFF"
-        );
-    }
-
-    #[test]
-    fn sata_health_preserves_unknown_state_and_separates_wear_from_failure() {
-        let passed = json!({"predictFailure": false});
-        assert_eq!(
-            assess_legacy(&passed, &json!({"remainingLifePercent": 90})).0,
-            "good"
-        );
-        assert_eq!(
-            assess_legacy(&json!({}), &json!({"remainingLifePercent": 90})).0,
-            "unknown"
-        );
-        for life in [0, 10] {
-            assert_eq!(
-                assess_legacy(&passed, &json!({"remainingLifePercent": life})),
-                ("caution", vec!["worn"])
-            );
-        }
-        assert_eq!(
-            assess_legacy(
-                &json!({"predictFailure": true}),
-                &json!({"remainingLifePercent": 90})
-            )
-            .0,
-            "bad"
-        );
-        assert_eq!(
-            assess_legacy(
-                &passed,
-                &json!({"availableSparePercent": 5, "spareThresholdPercent": 10})
-            ),
-            ("bad", vec!["spare"])
-        );
-        assert_eq!(
-            assess_legacy(&passed, &json!({"uncorrectableErrors": "2"})),
-            ("caution", vec!["uncorrectableErrors"])
-        );
-    }
-
-    #[test]
-    fn hdd_sector_warnings_do_not_turn_cable_counters_into_media_failures() {
-        let passed = json!({"predictFailure":false});
-        assert_eq!(
-            assess_legacy(
-                &passed,
-                &json!({"interfaceCrcErrors":"100", "powerOnHours":"80000"})
-            ),
-            ("good", vec![])
-        );
-        let sectors =
-            json!({"reallocatedSectors":"3", "pendingSectors":"2", "offlineUncorrectable":"1"});
-        assert_eq!(
-            assess_legacy(&passed, &sectors),
-            (
-                "caution",
-                vec!["reallocated", "pending", "offlineUncorrectable"]
-            )
-        );
-        assert_eq!(
-            assess_legacy(&json!({"predictFailure":true}), &sectors).0,
-            "bad"
-        );
     }
 }

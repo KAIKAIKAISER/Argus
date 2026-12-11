@@ -1,13 +1,18 @@
 //! Semantic application roles backed by the active GPUI theme.
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme, Icon, Theme, ThemeMode};
 use gpui_kit::*;
+
+use super::units::{ByteUnit, ByteUnitExt};
+use argus_view_logic::fonts::FontRole;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 /// Emphasis for names, headings and navigation. Segoe UI Variable supplies
 /// this weight. Requesting 600 selects YaHei UI Bold for Chinese text.
 pub const LABEL_WEIGHT: FontWeight = FontWeight::MEDIUM;
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
 pub struct Palette {
     pub ink: Hsla,
     pub muted: Hsla,
@@ -24,12 +29,26 @@ pub struct Palette {
     pub accent: Hsla,
     pub cpu: Hsla,
     pub cpu_e: Hsla,
+    /// LP E-cores: apart from both other core colours under red-green
+    /// colour vision deficiencies too, where a violet would match `cpu_e`.
+    pub cpu_lp: Hsla,
     pub memory: Hsla,
     pub io: Hsla,
     pub network: Hsla,
     pub gpu: Hsla,
+    pub npu: Hsla,
     pub battery: Hsla,
+    /// Temperatures on the history page.
+    pub temperature: Hsla,
     pub danger: Hsla,
+    /// The process list's categories (`processes.section.*`): apps,
+    /// background processes and Windows processes. Apart from the heat of
+    /// busy cells and the green of new processes.
+    pub group_apps: Hsla,
+    pub group_background: Hsla,
+    pub group_windows: Hsla,
+    /// Users' groups, in turn; the system's group takes `group_windows`.
+    pub group_users: [Hsla; 3],
     pub heat: Hsla,
     /// Icons standing in for a missing process icon.
     pub glyph: Hsla,
@@ -157,12 +176,23 @@ impl Palette {
             accent: colors.primary,
             cpu: colors.chart_1,
             cpu_e: token("cpu-e", dark),
+            cpu_lp: token("cpu-lp", dark),
             memory: colors.chart_2,
             io: colors.chart_3,
             network: colors.chart_4,
             gpu: colors.chart_5,
+            npu: token("npu", dark),
             battery: colors.chart_bullish,
+            temperature: token("temp", dark),
             danger: role(cx, "danger"),
+            group_apps: token("group-apps", dark),
+            group_background: token("group-background", dark),
+            group_windows: token("group-windows", dark),
+            group_users: [
+                token("group-user-1", dark),
+                token("group-user-2", dark),
+                token("group-user-3", dark),
+            ],
             heat: parse_color(&format!(
                 "rgb({})",
                 design()[if theme.mode == ThemeMode::Dark {
@@ -192,7 +222,8 @@ pub fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
                 .expect("theme color"),
         )
     };
-    let sans = installed_font("sans", cx);
+    resolve_families(cx);
+    let sans = family(Kind::Sans);
     let theme = Theme::global_mut(cx);
     let mut tokens = theme.semantic_tokens();
     tokens.colors.background = color("window-bg");
@@ -281,12 +312,12 @@ impl gpui_kit::base::RootPlugin for ProductSurface {
     fn prepare(&mut self, window: &mut Window, _: &mut Context<Self>) {
         window.set_rem_size(dimension("unit"));
     }
-    fn style(&self, surface: &mut Stateful<Div>, _: &mut Window, cx: &mut App) {
+    fn style(&self, surface: &mut Stateful<Div>, _: &mut Window, _: &mut App) {
         // Characters the interface family lacks (Chinese above all) take the
         // rest of the theme's list, as the interface's CSS font stack did. Left
         // to DirectWrite, an English system locale renders Chinese in the
         // Japanese Yu Gothic UI.
-        surface.text_style().font_fallbacks = Some(font_fallbacks(cx));
+        surface.text_style().font_fallbacks = Some(font_fallbacks());
         // Keep changing readings stable across pages, dialogs and notices.
         surface.text_style().font_features = Some(tabular());
         // The page, dialogs and notices inherit the shared body line height.
@@ -305,80 +336,253 @@ pub fn design() -> &'static serde_json::Value {
         serde_json::from_str(include_str!("../../../resources/theme.json")).expect("product theme")
     })
 }
-/// Large figures and titles use the display optical size where the system has it.
-pub fn display_font(cx: &App) -> SharedString {
-    installed_font("display", cx)
+/// Large figures and titles use the display optical size where the system
+/// has it, or the interface family the user chose.
+pub fn display_font() -> SharedString {
+    family(Kind::Display)
 }
 /// Addresses, ports, commands and code use the monospaced family.
-pub fn mono_font(cx: &App) -> SharedString {
-    installed_font("mono", cx)
+pub fn mono_font() -> SharedString {
+    family(Kind::Mono)
 }
 /// Hover hints: the family of the system's tooltips, which the interface's
-/// native `title` tooltips used, and the families for characters it lacks.
-pub fn tooltip_font(cx: &App) -> (SharedString, FontFallbacks) {
-    (installed_font("tooltip", cx), fallbacks("tooltip", cx))
+/// native `title` tooltips used (or the interface family the user chose),
+/// and the families for characters it lacks.
+pub fn tooltip_font() -> (SharedString, FontFallbacks) {
+    (family(Kind::Tooltip), fallbacks(Kind::Tooltip))
 }
 /// The interface families after the one in use, for characters it lacks.
-fn font_fallbacks(cx: &App) -> FontFallbacks {
-    fallbacks("sans", cx)
+fn font_fallbacks() -> FontFallbacks {
+    fallbacks(Kind::Sans)
 }
-/// The families of a theme font list after the one in use.
-fn fallbacks(kind: &str, cx: &App) -> FontFallbacks {
-    static SANS: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
-    static TOOLTIP: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
-    let cell = if kind == "tooltip" { &TOOLTIP } else { &SANS };
-    cell.get_or_init(|| {
-        let family = installed_font(kind, cx);
-        FontFallbacks::from_fonts(
-            design()["fonts"][kind]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .skip_while(|name| *name != family.as_ref())
-                .skip(1)
-                .map(str::to_owned)
-                .collect(),
-        )
+
+/// A family's part in the interface: a list in `resources/theme.json`'s
+/// `fonts`, and the role whose chosen family takes its place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Sans,
+    Display,
+    Mono,
+    Tooltip,
+}
+
+impl Kind {
+    const ALL: [Kind; 4] = [Kind::Sans, Kind::Display, Kind::Mono, Kind::Tooltip];
+
+    fn key(self) -> &'static str {
+        match self {
+            Kind::Sans => "sans",
+            Kind::Display => "display",
+            Kind::Mono => "mono",
+            Kind::Tooltip => "tooltip",
+        }
+    }
+
+    fn role(self) -> FontRole {
+        match self {
+            Kind::Mono => FontRole::Mono,
+            Kind::Sans | Kind::Display | Kind::Tooltip => FontRole::Interface,
+        }
+    }
+}
+
+/// What became of the family the user chose for a role, as last applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chosen {
+    /// None: the theme's families.
+    Default,
+    /// The family chosen is in use.
+    Applied(SharedString),
+    /// The system has no family by the name saved (uninstalled since, or the
+    /// preferences came from another computer); the theme's are in use until
+    /// it is installed again.
+    Missing(SharedString),
+    /// A symbol or icon font, or one without Latin letters, which cannot show
+    /// the interface; the theme's are in use.
+    Unsuitable(SharedString),
+}
+
+/// The families in use: the theme's first installed ones, with those the
+/// user chose in their place.
+struct Families {
+    choice: [Option<SharedString>; 2],
+    chosen: [Chosen; 2],
+    kinds: [SharedString; 4],
+}
+
+thread_local! {
+    /// The families the user chose, by `FontRole::index`; `apply` takes them up.
+    static CHOICE: RefCell<[Option<SharedString>; 2]> = RefCell::default();
+    /// The theme's own families, found once: what a choice falls back to.
+    static THEME_FAMILIES: RefCell<Option<[SharedString; 4]>> = const { RefCell::new(None) };
+    static FAMILIES: RefCell<Option<Families>> = const { RefCell::new(None) };
+    /// The fallback lists by kind and interface language.
+    static FALLBACKS: RefCell<HashMap<(u8, u8), FontFallbacks>> = RefCell::default();
+    /// Changes with the families in use (`font_epoch`).
+    static FONT_EPOCH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Sets the family the user chose for `role`, or none for the theme's; the
+/// caller applies the theme again (`apply`), which takes it up, and redraws.
+pub fn choose_font(role: FontRole, family: Option<String>) {
+    CHOICE.with(|choice| choice.borrow_mut()[role.index()] = family.map(SharedString::from));
+}
+
+/// What became of the family chosen for `role` when the theme was last applied.
+pub fn chosen_font(role: FontRole) -> Chosen {
+    FAMILIES.with(|families| {
+        families
+            .borrow()
+            .as_ref()
+            .map_or(Chosen::Default, |families| {
+                families.chosen[role.index()].clone()
+            })
     })
-    .clone()
 }
-/// The first family of a theme font list that the system has; a missing
-/// family would otherwise fall back to a proportional default.
-fn installed_font(kind: &str, cx: &App) -> SharedString {
-    static SANS: std::sync::OnceLock<SharedString> = std::sync::OnceLock::new();
-    static DISPLAY: std::sync::OnceLock<SharedString> = std::sync::OnceLock::new();
-    static MONO: std::sync::OnceLock<SharedString> = std::sync::OnceLock::new();
-    static TOOLTIP: std::sync::OnceLock<SharedString> = std::sync::OnceLock::new();
-    let cell = match kind {
-        "sans" => &SANS,
-        "mono" => &MONO,
-        "tooltip" => &TOOLTIP,
-        _ => &DISPLAY,
+
+/// The theme's own family for `role`: what is in use without a choice.
+pub fn theme_font(role: FontRole) -> SharedString {
+    let kind = match role {
+        FontRole::Interface => Kind::Sans,
+        FontRole::Mono => Kind::Mono,
     };
-    cell.get_or_init(|| {
-        let system = cx.text_system();
-        design()["fonts"][kind]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .find(|name| {
-                let id = system.resolve_font(&gpui_kit::font(name.to_string()));
-                system
-                    .get_font_for_id(id)
-                    .is_some_and(|resolved| resolved.family.as_ref() == *name)
+    THEME_FAMILIES
+        .with(|families| families.borrow().as_ref().map(|f| f[kind as usize].clone()))
+        .unwrap_or_else(|| listed(kind))
+}
+
+/// A number that changes whenever the families in use do: measurements
+/// kept across frames (column widths, toolbar levels) compare it, as they
+/// compare the font size.
+pub fn font_epoch() -> u32 {
+    FONT_EPOCH.get()
+}
+
+/// The family in use for `kind`; before the theme is applied (in tests), the
+/// first of its theme list.
+fn family(kind: Kind) -> SharedString {
+    FAMILIES
+        .with(|families| {
+            families
+                .borrow()
+                .as_ref()
+                .map(|families| families.kinds[kind as usize].clone())
+        })
+        .unwrap_or_else(|| listed(kind))
+}
+
+fn listed(kind: Kind) -> SharedString {
+    SharedString::new_static(theme_list(kind.key()).first().copied().unwrap_or_default())
+}
+
+/// The names of a `fonts` list of the theme.
+fn theme_list(key: &str) -> Vec<&'static str> {
+    design()["fonts"][key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect()
+}
+
+/// The families of a kind's theme list after the one in use, then the
+/// interface language's CJK families, for the characters it lacks.
+fn fallbacks(kind: Kind) -> FontFallbacks {
+    let locale = argus_core::i18n::locale();
+    let key = (kind as u8, locale as u8);
+    if let Some(cached) = FALLBACKS.with(|cache| cache.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let script = match locale {
+        argus_core::i18n::Locale::JaJp => "japanese",
+        argus_core::i18n::Locale::KoKr => "korean",
+        argus_core::i18n::Locale::ZhTw => "traditionalChinese",
+        // Segoe UI Variable has no Hebrew; Segoe UI does.
+        argus_core::i18n::Locale::HeIl => "hebrew",
+        argus_core::i18n::Locale::ArSa => "arabic",
+        _ => "fallback",
+    };
+    let fallbacks = FontFallbacks::from_fonts(argus_view_logic::fonts::fallbacks(
+        &family(kind),
+        &theme_list(kind.key()),
+        &theme_list(script),
+    ));
+    FALLBACKS.with(|cache| cache.borrow_mut().insert(key, fallbacks.clone()));
+    fallbacks
+}
+
+/// Finds the families in use when the choices changed since: the first of
+/// each theme list that the system has (a missing family would otherwise
+/// fall back to a proportional default), or the family chosen where it is
+/// installed and can show the interface.
+///
+/// A family found missing stays so until Argus restarts: the text system
+/// keeps the fallback it resolved to. One installed since, never asked for
+/// before, is found (the text system reads the fonts again for it).
+fn resolve_families(cx: &App) {
+    let choice = CHOICE.with(|choice| choice.borrow().clone());
+    if FAMILIES.with(|families| {
+        families
+            .borrow()
+            .as_ref()
+            .is_some_and(|families| families.choice == choice)
+    }) {
+        return;
+    }
+    let system = cx.text_system();
+    // Resolved to itself and not to a fallback: the family is installed.
+    let installed = |name: &str| {
+        let id = system.resolve_font(&gpui_kit::font(name.to_string()));
+        system
+            .get_font_for_id(id)
+            .is_some_and(|resolved| resolved.family.as_ref() == name)
+    };
+    let theme = THEME_FAMILIES.with(|families| {
+        families
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                Kind::ALL.map(|kind| {
+                    theme_list(kind.key())
+                        .into_iter()
+                        .find(|name| installed(name))
+                        .map(SharedString::new_static)
+                        .unwrap_or_else(|| {
+                            if kind == Kind::Mono {
+                                cx.theme().mono_font_family.clone()
+                            } else {
+                                cx.theme().font_family.clone()
+                            }
+                        })
+                })
             })
-            .map(|name| SharedString::from(name.to_owned()))
-            .unwrap_or_else(|| {
-                if kind == "mono" {
-                    cx.theme().mono_font_family.clone()
-                } else {
-                    cx.theme().font_family.clone()
-                }
-            })
-    })
-    .clone()
+            .clone()
+    });
+    let chosen = choice.clone().map(|name| match name {
+        None => Chosen::Default,
+        Some(name) if !installed(&name) => Chosen::Missing(name),
+        Some(name) if crate::system_fonts::family_usable(&name) == Some(false) => {
+            Chosen::Unsuitable(name)
+        }
+        Some(name) => Chosen::Applied(name),
+    });
+    let kinds = Kind::ALL.map(|kind| match &chosen[kind.role().index()] {
+        Chosen::Applied(name) => name.clone(),
+        _ => theme[kind as usize].clone(),
+    });
+    let changed = FAMILIES.with(|families| {
+        let mut families = families.borrow_mut();
+        let changed = families.as_ref().is_none_or(|old| old.kinds != kinds);
+        *families = Some(Families {
+            choice,
+            chosen,
+            kinds,
+        });
+        changed
+    });
+    if changed {
+        FALLBACKS.with(|cache| cache.borrow_mut().clear());
+        FONT_EPOCH.set(FONT_EPOCH.get().wrapping_add(1));
+    }
 }
 pub fn dimension(key: &str) -> Pixels {
     px(design()["layout"][key].as_f64().expect("layout token") as f32)
@@ -395,7 +599,12 @@ pub fn base_font_size() -> f32 {
 /// GPUI's default (about 1.618) made wrapped text,
 /// and the boxes it sizes, taller than the interface's.
 pub fn line_height() -> DefiniteLength {
-    relative(design()["lineHeight"].as_f64().expect("theme line height") as f32)
+    // Read once: every table cell asks for it on every frame.
+    static LINE_HEIGHT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    relative(
+        *LINE_HEIGHT
+            .get_or_init(|| design()["lineHeight"].as_f64().expect("theme line height") as f32),
+    )
 }
 /// A text size written for the theme's 13 px base, following the base font
 /// size the user chose: the interface's `calc(N rem / 13)`. Spacing and
@@ -410,7 +619,7 @@ pub fn font_dimension(key: &str) -> Pixels {
 /// Use the same family and fallbacks as the text drawn by the product surface.
 pub fn text_run(text: &str, weight: FontWeight, cx: &App) -> TextRun {
     let mut font = gpui_kit::font(cx.theme().font_family.clone());
-    font.fallbacks = Some(font_fallbacks(cx));
+    font.fallbacks = Some(font_fallbacks());
     font.features = tabular();
     font.weight = weight;
     TextRun {
@@ -449,8 +658,14 @@ pub fn set_font_size(size: f32) {
 }
 pub fn heat_alpha(field: &str, value: f64) -> f32 {
     let heat = &design()["heat"];
+    if matches!(field, "power" | "powerTrend") {
+        // By the level shown, none for the lowest.
+        let top = argus_core::power::LEVELS.len() - 1;
+        let level = argus_core::power::level(value) as f64 / top as f64;
+        return (level * heat["opacity"].as_f64().unwrap()) as f32;
+    }
     let kind = match field {
-        "cpu" | "gpu" => "percent",
+        "cpu" | "cpuKernel" | "cpuUser" | "gpu" => "percent",
         "mem" | "workingSet" | "commit" | "gpuDedicated" | "gpuShared" => "memory",
         "io" | "ioRead" | "ioWrite" | "ioOther" | "diskRead" | "diskWrite" | "net"
         | "netReceived" | "netSent" => "rate",
@@ -541,10 +756,6 @@ pub fn ease_move(t: f32) -> f32 {
 pub fn fluent(ms: u64, curve: fn(f32) -> f32) -> gpui_kit::base::motion::Transition {
     gpui_kit::base::motion::Transition::new(std::time::Duration::from_millis(ms)).ease(curve)
 }
-/// The display face for dialog titles and the About name.
-pub const DISPLAY_FONT: &str = "Segoe UI Variable Display";
-/// Monospaced text: commands, paths, licences.
-pub const MONO_FONT: &str = "Cascadia Mono";
 pub fn motion_duration() -> std::time::Duration {
     let milliseconds = design()["light"]["t-med"]
         .as_str()
@@ -574,173 +785,73 @@ pub(super) fn parse_color(css: &str) -> Hsla {
     }
     .into()
 }
-/// The component set's icon for a product icon name; unknown names show a circle.
-pub fn icon_name(name: &str) -> IconName {
-    match name {
-        "ProcessesIcon" => IconName::LayoutList,
-        "PulseIcon" => IconName::Activity,
-        "ServicesIcon" => IconName::Settings2,
-        "PowerIcon" => IconName::Power,
-        "DownloadIcon" => IconName::Download,
-        "UpdateIcon" => IconName::Download,
-        "GlobeIcon" => IconName::Globe,
-        "HistoryIcon" => IconName::Clock,
-        "SettingsIcon" => IconName::Settings,
-        "MenuIcon" => IconName::Menu,
-        "AppsIcon" => IconName::LayoutGrid,
-        "TreeIcon" => IconName::ListTree,
-        "ExpandAllIcon" => IconName::ChevronsUpDown,
-        "CollapseAllIcon" => IconName::ChevronsDownUp,
-        "ListIcon" => IconName::List,
-        "PauseIcon" => IconName::Pause,
-        "PlayIcon" => IconName::Play,
-        "LockIcon" => IconName::Lock,
-        "PanelIcon" => IconName::PanelRight,
-        "PanelAutoIcon" => IconName::PanelRight,
-        "RunTaskIcon" => IconName::SquareTerminal,
-        "ChevronDown" => IconName::ChevronDown,
-        "ChevronRight" => IconName::ChevronRight,
-        "ChevronUp" => IconName::ChevronUp,
-        "MinimizeIcon" => IconName::Minus,
-        "MaximizeIcon" => IconName::Square,
-        "DismissIcon" => IconName::X,
-        "CloseIcon" => IconName::X,
-        "CpuIcon" => IconName::Cpu,
-        "ChipIcon" => IconName::Cpu,
-        "KernelIcon" => IconName::Microchip,
-        "MemoryIcon" => IconName::MemoryStick,
-        "DiskIcon" => IconName::HardDrive,
-        "GpuIcon" => IconName::Gpu,
-        "NetworkIcon" => IconName::EthernetPort,
-        "BatteryIcon" => IconName::Battery,
-        "ComputerIcon" => IconName::Monitor,
-        "RefreshIcon" => IconName::RotateCw,
-        "RestartIcon" => IconName::RotateCw,
-        "LanguageIcon" => IconName::Globe,
-        "KeyboardIcon" => IconName::Keyboard,
-        "ShieldIcon" => IconName::Shield,
-        "MotionIcon" => IconName::Sparkles,
-        "SparkleIcon" => IconName::Sparkles,
-        "InfoIcon" => IconName::Info,
-        "CopyIcon" => IconName::Copy,
-        "EyeIcon" => IconName::Eye,
-        "EyeOffIcon" => IconName::EyeOff,
-        "AppIcon" => IconName::AppWindow,
-        "GenericAppIcon" => IconName::AppWindow,
-        "ThemeIcon" => IconName::SunMoon,
-        "DataIcon" => IconName::Database,
-        "StorageIcon" => IconName::Database,
-        "RulesIcon" => IconName::Zap,
-        "BoltIcon" => IconName::Zap,
-        "SearchIcon" => IconName::Search,
-        "ExternalLinkIcon" => IconName::ExternalLink,
-        "ExternalIcon" => IconName::ExternalLink,
-        "FolderIcon" => IconName::FolderOpen,
-        "FilterIcon" => IconName::Funnel,
-        "LeafIcon" => IconName::Leaf,
-        "NoteIcon" => IconName::StickyNote,
-        "NotesIcon" => IconName::NotebookText,
-        "PinIcon" => IconName::Pin,
-        "UnpinIcon" => IconName::PinOff,
-        "TrashIcon" => IconName::Trash,
-        "GoToIcon" => IconName::SquareArrowOutUpRight,
-        "EndIcon" => IconName::CircleX,
-        "BranchEndIcon" => IconName::ListX,
-        "GaugeIcon" => IconName::Gauge,
-        "StopIcon" => IconName::Square,
-        "TrayIcon" => IconName::PanelBottom,
-        "TimerIcon" => IconName::Timer,
-        "TransferIcon" => IconName::ArrowLeftRight,
-        "StarIcon" => IconName::Star,
-        "ChatIcon" => IconName::MessageCircle,
-        "DocumentIcon" => IconName::FileText,
-        "NavSideIcon" => IconName::PanelLeft,
-        "NavTopIcon" => IconName::PanelTop,
-        "WarningIcon" => IconName::TriangleAlert,
-        "CheckIcon" => IconName::Check,
-        "PointerIcon" => IconName::MousePointer2,
-        "ArrowRightIcon" => IconName::ArrowRight,
-        _ => IconName::Circle,
-    }
-}
-/// The interface's own icon for a product icon name; the component set's
-/// nearest one (`icon_name`) when a product asset is unavailable.
+/// A product icon in `color`: the Lucide icon named for it (`assets`), in
+/// the interface's stroke.
 pub fn icon(name: &str, color: Hsla) -> Icon {
     glyph(name).text_color(color)
 }
 /// An icon in the text colour around it (`currentColor`), following hover.
+/// In a right-to-left interface a chevron points the other way: what it
+/// leads to (a submenu, a collapsed row's children, the next page) lies to
+/// its left.
 pub fn glyph(name: &str) -> Icon {
-    match super::assets::ui_icon(name) {
-        Some(path) => Icon::empty().path(path),
-        None => Icon::new(icon_name(name)),
-    }
-    .size_4()
+    let name = match name {
+        "GoToIcon" | "ArrowRightIcon" if gpui_kit::gpui::is_right_to_left_interface() => {
+            "ArrowLeftIcon"
+        }
+        "PanelIcon" if gpui_kit::gpui::is_right_to_left_interface() => "NavSideIcon",
+        "PanelAutoIcon" if gpui_kit::gpui::is_right_to_left_interface() => "PanelAutoLeftIcon",
+        "ChevronRight" if gpui_kit::gpui::is_right_to_left_interface() => "ChevronLeft",
+        "ChevronLeft" if gpui_kit::gpui::is_right_to_left_interface() => "ChevronRight",
+        name => name,
+    };
+    Icon::empty().path(super::assets::icon_path(name)).size_4()
 }
 pub fn label(key: &str) -> String {
     argus_core::i18n::text(key)
 }
 pub fn count(value: f64) -> String {
-    let raw = format!("{:.0}", value);
-    let mut output = String::new();
-    let len = raw.len();
-    for (i, c) in raw.chars().enumerate() {
-        if i > 0 && (len - i).is_multiple_of(3) {
-            output.push(',');
-        }
-        output.push(c);
-    }
-    output
+    crate::regional::count(value)
+}
+/// A grouped integer with plural selection independent of its separators.
+pub fn counted(key: &str, value: u64, extra: &[(&str, &dyn std::fmt::Display)]) -> String {
+    let display = crate::regional::digits(&value.to_string());
+    let mut args: Vec<(&str, &dyn std::fmt::Display)> = vec![("count", &display)];
+    args.extend_from_slice(extra);
+    argus_core::i18n::format_count(key, value, &args)
+}
+/// A fractional quantity keeps its raw value for language-specific plural rules.
+pub fn quantity(key: &str, value: f64) -> String {
+    let display = crate::regional::numeric(value.to_string());
+    argus_core::i18n::format_count(key, value, &[("count", &display)])
 }
 pub fn cpu(value: f64) -> String {
     if value < 0.05 {
         "0".into()
     } else if value >= 10. {
-        format!("{value:.0}")
+        crate::regional::number!("{value:.0}")
     } else {
-        format!("{value:.1}")
+        crate::regional::number!("{value:.1}")
     }
 }
+/// Memory in the chosen byte units (`ByteUnit::memory`).
 pub fn memory(value: f64) -> String {
-    let gb = value / 1073741824.;
-    if gb >= 10. {
-        format!("{gb:.1} GB")
-    } else if gb >= 1. {
-        format!("{gb:.2} GB")
-    } else {
-        format!("{:.1} MB", value / 1048576.)
-    }
+    ByteUnit::current().memory(value)
 }
+/// A size or, with `rate`, a rate in the chosen byte units; idle rates show a bare 0.
 pub fn bytes(value: f64, rate: bool) -> String {
     if rate {
-        // Rates read in whole kilobytes at least; idle shows a bare 0.
-        const KB: f64 = 1024.;
-        const MB: f64 = KB * 1024.;
-        const GB: f64 = MB * 1024.;
-        return if value < 1. {
-            "0".into()
-        } else if value < MB {
-            format!("{} KB/s", (value / KB).round().max(1.))
-        } else if value < GB {
-            format!("{:.1} MB/s", value / MB)
-        } else {
-            format!("{:.2} GB/s", value / GB)
-        };
-    }
-    let suffix = "";
-    let mut amount = value;
-    let mut unit = 0;
-    while amount >= 1024. && unit < 4 {
-        amount /= 1024.;
-        unit += 1;
-    }
-    let names = ["B", "KB", "MB", "GB", "TB"];
-    if value == 0. {
-        return "0".into();
-    }
-    if unit <= 1 {
-        format!("{amount:.0} {}{suffix}", names[unit])
+        ByteUnit::current().rate(value)
     } else {
-        format!("{amount:.1} {}{suffix}", names[unit])
+        ByteUnit::current().size(value)
+    }
+}
+/// An idle rate with its unit: "0 KB/s", or "0 Kbps" in bits.
+pub fn idle_rate(bits: bool) -> String {
+    if bits {
+        "0 Kbps".into()
+    } else {
+        ByteUnit::current().rate_shown(0.)
     }
 }
 pub fn network(value: f64, bits: bool) -> String {
@@ -754,7 +865,7 @@ pub fn network(value: f64, bits: bool) -> String {
         amount /= 1000.;
         unit += 1;
     }
-    format!("{amount:.1} {}", units[unit])
+    crate::regional::number!("{amount:.1} {}", units[unit])
 }
 
 #[cfg(test)]
@@ -783,14 +894,21 @@ mod tests {
             "gpuShared",
             "net",
             "io",
+            "power",
+            "powerTrend",
         ] {
             assert!(super::heat_alpha(field, 1_000_000_000.) > 0.);
         }
-        assert_eq!(super::bytes(2_199_023_255_552., false), "2.0 TB");
+        // An idle process's power level has no heat.
+        assert_eq!(super::heat_alpha("power", 0.), 0.);
+        assert_eq!(
+            super::bytes(2_199_023_255_552., false),
+            crate::regional::numeric("2.0 TB".into())
+        );
     }
 
-    /// Every string in the Chinese interface text.
-    fn chinese_strings() -> Vec<String> {
+    /// Every string in the Chinese and Japanese interface text.
+    fn cjk_strings() -> Vec<String> {
         fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
             match value {
                 serde_json::Value::String(text) => out.push(text.clone()),
@@ -799,13 +917,17 @@ mod tests {
                 _ => {}
             }
         }
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../locales/zh-CN");
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir).expect("Chinese locale") {
-            let path = entry.expect("locale file").path();
-            if path.extension().is_some_and(|e| e == "json") {
-                let text = std::fs::read_to_string(&path).expect("locale text");
-                collect(&serde_json::from_str(&text).expect("locale JSON"), &mut out);
+        for locale in ["zh-CN", "zh-TW", "ja-JP"] {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../locales")
+                .join(locale);
+            for entry in std::fs::read_dir(dir).expect("CJK locale") {
+                let path = entry.expect("locale file").path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    let text = std::fs::read_to_string(&path).expect("locale text");
+                    collect(&serde_json::from_str(&text).expect("locale JSON"), &mut out);
+                }
             }
         }
         out
@@ -815,20 +937,23 @@ mod tests {
     /// no line starts with closing punctuation or
     /// ends with opening punctuation, while ideographs still break.
     #[test]
-    fn chinese_text_respects_cjk_punctuation() {
-        let strings = chinese_strings();
+    fn cjk_text_respects_punctuation() {
+        let strings = cjk_strings();
         assert!(!strings.is_empty());
         let mut ideograph_breaks = 0;
         for text in &strings {
-            let chars: Vec<char> = text.chars().collect();
-            let at = |i: usize| chars.get(i).copied().unwrap_or('\0');
-            for i in 1..chars.len() {
-                let (before, after) = (at(i - 1), at(i));
-                if before == ' ' {
+            let breaks: std::collections::HashSet<usize> =
+                LineWrapper::break_indices(text).collect();
+            let mut previous = None;
+            for (index, after) in text.char_indices() {
+                let Some(before) = previous.replace(after) else {
+                    continue;
+                };
+                // A space or a line feed always ends its line.
+                if before == ' ' || before == '\n' {
                     continue;
                 }
-                let before2 = if i >= 2 { at(i - 2) } else { '\0' };
-                let allowed = LineWrapper::is_wrap_opportunity(before2, before, after, at(i + 1));
+                let allowed = breaks.contains(&index);
                 assert!(
                     !(allowed && "。，、）」』】》”：；！？…".contains(after)),
                     "a line may start with {after:?} in {text:?}"
@@ -844,5 +969,31 @@ mod tests {
             }
         }
         assert!(ideograph_breaks > 0);
+    }
+
+    /// The normal break rules for Chinese and Japanese text: small kana and
+    /// the prolonged sound mark may start a line, a quotation mark stays with
+    /// the text it encloses, ellipses and dashes stay together, and ideographs
+    /// break from Latin words without a space.
+    #[test]
+    fn cjk_breaks_follow_the_normal_rules() {
+        let allowed = |text: &str, before: &str| {
+            assert!(text.starts_with(before));
+            LineWrapper::break_indices(text).any(|index| index == before.len())
+        };
+        assert!(allowed("きゃく", "き"));
+        assert!(allowed("カード", "カ"));
+        let quoted = "选择“跟随系统”时";
+        assert!(!allowed(quoted, "选择“"));
+        assert!(allowed(quoted, "选择“跟"));
+        assert!(!allowed(quoted, "选择“跟随系统"));
+        assert!(!allowed("请稍候……完成", "请稍候"));
+        assert!(!allowed("请稍候……完成", "请稍候…"));
+        assert!(allowed("请稍候……完成", "请稍候……"));
+        assert!(allowed("中文——中文", "中文"));
+        assert!(!allowed("中文——中文", "中文—"));
+        assert!(allowed("使用GPU加速", "使用"));
+        assert!(allowed("使用GPU加速", "使用GPU"));
+        assert!(!allowed("使用GPU加速", "使用G"));
     }
 }

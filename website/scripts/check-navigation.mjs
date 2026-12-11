@@ -1,14 +1,24 @@
 // Exercise the public pages in a fresh headless browser profile and keep screenshots for review.
 // Run it against a built preview (start-website.bat preview).
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { Browser } from "./browser.mjs";
+import { checkDemoMotion, checkTourHandOver } from "./check-demo-motion.mjs";
+import {
+  checkPerformanceCompact,
+  checkPickerPointerKeyboard,
+  checkPickerReflow,
+  checkPickerZoom,
+  checkProcessOverviewCompact,
+  checkWindowCaptionWithExpandedSideNavigation,
+} from "./check-performance-compact.mjs";
 import { workDir } from "./paths.mjs";
 
 const base = new URL(process.argv[2] ?? "http://127.0.0.1:4321").origin;
 const output = resolve(process.argv[3] ?? join(workDir, "review"));
 await mkdir(output, { recursive: true });
+const builtSite = JSON.parse(await readFile(join(workDir, "dist/input/site.json"), "utf8"));
 const browser = await Browser.launch();
 const results = [];
 const violations =
@@ -33,6 +43,18 @@ async function clean(page, where) {
 }
 
 try {
+  await checkDemoMotion(browser, base);
+  await checkTourHandOver(browser, base);
+  results.push({ performanceCompact: await checkPerformanceCompact(browser, base, output) });
+  results.push({ pickerReflow: await checkPickerReflow(browser, base, output) });
+  results.push({ pickerPointerKeyboard: await checkPickerPointerKeyboard(browser, base, output) });
+  results.push({ pickerZoom: await checkPickerZoom(browser, base) });
+  const processOverviewCompact = await checkProcessOverviewCompact(browser, base, output);
+  results.push({ processOverviewCompact });
+  assert(processOverviewCompact.passed, "The Processes overview keeps a selectable Apps row at compact window sizes");
+  const windowCaption = await checkWindowCaptionWithExpandedSideNavigation(browser, base, output);
+  results.push({ windowCaption });
+  assert(windowCaption.passed, "The compact caption and expanded side navigation follow native layout rules");
   for (const [width, height] of [
     [1440, 900],
     [768, 1024],
@@ -48,8 +70,17 @@ try {
     const plain = await still.eval(() => ({
       title: document.querySelector("h1")?.textContent.trim(),
       rows: document.querySelectorAll(".a-tbody .a-tr").length,
+      overviewHeight: document.querySelector(".a-vitals")?.offsetHeight ?? 0,
+      cards: document.querySelector(".feature-cards")?.offsetHeight ?? 0,
     }));
     assert(plain.title && plain.rows > 10, "The first screen renders without scripts");
+    // A phone held upright shows the README's feature demos in place of the
+    // desktop, which is then left out of the layout.
+    if (mobile) assert(plain.cards > 0, "A phone held upright shows the feature demos without scripts");
+    else {
+      assert(plain.overviewHeight > 0, "The regular window renders its overview band before hydration");
+      assert.equal(plain.cards, 0, "Only a phone held upright shows the feature demos");
+    }
     await still.close();
 
     const page = await browser.newPage({ width, height, mobile, reducedMotion: true, scheme: "light" });
@@ -66,6 +97,23 @@ try {
     await choose(page, "dark");
     const home = await state(page);
     assert(home.theme === "dark" && home.stored === "dark" && home.overflow <= 0, "Home theme and width");
+    const preserved = await page.eval(() => {
+      const visible = selector => {
+        const node = document.querySelector(selector);
+        return !!node?.getClientRects().length && getComputedStyle(node).display !== "none";
+      };
+      return {
+        github: visible(".mast .gh-stars"),
+        star: visible(".mast .gh-star") && visible(".mast .gh-count"),
+        search: visible(".mast-tools > [data-search-open]"),
+        download: visible(".mast .mast-get"),
+        language: visible(".mast .lang-trigger"),
+        theme: visible(".mast .theme-trigger"),
+      };
+    });
+    for (const control of ["github", "search", "download", "language", "theme"])
+      assert(preserved[control], `${width}px: missing header ${control}`);
+    if (builtSite.repository?.stars !== undefined) assert(preserved.star, `${width}px: missing GitHub star badge`);
     await page.screenshot(shot("home"));
 
     // The window hydrates, sorts by a column and switches pages.
@@ -122,7 +170,7 @@ try {
       ),
     );
     await page.waitFor(
-      (path) => location.pathname === path && !!document.querySelector("#nd-page h1"),
+      (path) => location.pathname === path && !!document.querySelector("#nd-page h1") && !document.title.startsWith("Argus 文档"),
       target,
     );
     const current = await page.eval(() => ({
@@ -172,8 +220,9 @@ try {
     // Enter opens the highlighted result in place once the list has settled.
     await page.waitFor(() => !!document.querySelector('[role="dialog"] [role="option"][aria-selected="true"]'));
     await new Promise((resolve) => setTimeout(resolve, 400));
-    await page.key("Enter", { code: "Enter", keyCode: 13 });
+    // Read before the key: the result can open before a later read, which would then wait for a change already made.
     const before = await page.eval(() => location.href);
+    await page.key("Enter", { code: "Enter", keyCode: 13 });
     await page.waitFor((href) => location.href !== href && !document.querySelector('[role="dialog"] input'), before);
     assert(await page.eval(() => window.argusSamePage === true), "Search opens results without reloading");
     await clean(page, target);
@@ -182,6 +231,16 @@ try {
     await page.goto(base + "/en/");
     await page.waitFor(() => document.querySelector(".stage .a-nav")?.textContent.includes("Processes"));
     await clean(page, "/en/");
+
+    // A chosen language opens from the root address; a link within the site
+    // keeps the page asked for and offers the chosen one instead.
+    await page.eval(() => localStorage.setItem("argus-language", "en"));
+    await page.goto(base + "/");
+    await page.waitFor(() => location.pathname === "/en/");
+    await page.eval(() => { location.href = "/"; });
+    await page.waitFor(() => location.pathname === "/" && document.querySelector(".language-offer")?.lang === "en-US");
+    await clean(page, "language choice");
+    await page.eval(() => localStorage.removeItem("argus-language"));
     results.push({ width, theme: home.theme, app, article: target, searchResults: hits });
     await page.close();
   }

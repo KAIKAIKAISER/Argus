@@ -1,6 +1,8 @@
 "use client";
+import { useSiteCopy } from "@/components/site/LocaleProvider";
+import { dateLocale, type Language } from "@/lib/languages";
 import { useEffect, useRef, useState } from "react";
-import Curve, { advanceClock, type SampleClock } from "../replica/Curve";
+import Curve, { advanceClock, freezeClock, type SampleClock } from "../replica/Curve";
 import { sampleAt, span } from "../replica/model";
 
 const text = {
@@ -23,11 +25,12 @@ const text = {
     measuring: "Measuring this display's refresh rate…",
   },
 };
+const compareReadout = { format: (v: number) => Math.round(v) + "%" };
 const common = [48, 50, 60, 75, 90, 100, 120, 144, 165, 180, 200, 240, 280, 360];
 
 // The same recorded CPU load drawn both ways, side by side.
-export default function CurveCompare({ lang }: { lang: "zh" | "en" }) {
-  const t = text[lang];
+export default function CurveCompare({ lang }: { lang: Language }) {
+  const t = useSiteCopy(text);
   const root = useRef<HTMLDivElement>(null);
   const [tick, setTick] = useState(0);
   // Each visit shows another stretch of the made-up load. The server draws the
@@ -35,18 +38,23 @@ export default function CurveCompare({ lang }: { lang: "zh" | "en" }) {
   const [from, setFrom] = useState(0);
   useEffect(() => setFrom(1000 + Math.floor(Math.random() * 1_000_000)), []);
   const [visible, setVisible] = useState(false);
+  const [pageShown, setPageShown] = useState(true);
   const [hz, setHz] = useState<number | null>(null);
-  // Its own sample clock: the demo window's stops while the window is off screen.
   const [clock] = useState<SampleClock>(() => ({ at: 0, rest: true }));
   useEffect(() => {
     const io = new IntersectionObserver(([e]) => setVisible(e.isIntersecting));
     if (root.current) io.observe(root.current);
-    return () => io.disconnect();
+    // A background tab shows nothing; an unfocused window may still be in view.
+    const sync = () => setPageShown(!document.hidden);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      io.disconnect();
+      document.removeEventListener("visibilitychange", sync);
+    };
   }, []);
+  const active = visible && pageShown;
   useEffect(() => {
-    if (!visible) return;
-    // A sample at once, so the curve moves as soon as it comes into view;
-    // out of view it rests where the last scroll ended.
+    if (!active) return;
     const sample = () => {
       advanceClock(clock, 1000);
       setTick((v) => v + 1);
@@ -55,9 +63,9 @@ export default function CurveCompare({ lang }: { lang: "zh" | "en" }) {
     const id = setInterval(sample, 1000);
     return () => {
       clearInterval(id);
-      clock.rest = true;
+      freezeClock(clock, 1000);
     };
-  }, [visible, clock]);
+  }, [active, clock]);
   // Count animation frames for a second, then snap to the nearest common refresh rate.
   useEffect(() => {
     if (!visible || hz) return;
@@ -76,8 +84,6 @@ export default function CurveCompare({ lang }: { lang: "zh" | "en" }) {
     handle = requestAnimationFrame(count);
     return () => cancelAnimationFrame(handle);
   }, [visible, hz]);
-  // Under the pointer each curve shows its reading at that moment, as in the app.
-  const readout = { format: (v: number) => Math.round(v) + "%" };
   const values = Array.from({ length: span + 2 }, (_, i) => sampleAt(from + tick - span - 1 + i).cpu);
   const lane = (name: string, note: string, smooth: boolean) => (
     <div className={"compare-lane" + (smooth ? " is-own" : "")}>
@@ -92,15 +98,15 @@ export default function CurveCompare({ lang }: { lang: "zh" | "en" }) {
           tick={tick}
           interval={1000}
           motion={smooth ? "smooth" : "step"}
-          running={visible}
+          running={active}
           clock={clock}
-          readout={readout}
+          readout={compareReadout}
         />
       </div>
     </div>
   );
   return (
-    <div className="compare" ref={root}>
+    <div className="compare" ref={root} data-markdown="skip">
       <div className="compare-lanes" data-ui>
         {lane(t.argus, t.argusNote, true)}
         {lane(t.native, t.nativeNote, false)}

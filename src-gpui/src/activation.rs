@@ -1,5 +1,7 @@
 //! A user-requested activation can rise above an obstructing topmost window.
 //! The temporary elevation ends when this window loses activation or hides.
+//! Keeping the window on top (`keep_on_top`) is the user's own choice and
+//! stays until it is turned off.
 use std::cell::Cell;
 #[cfg(test)]
 mod pressure_tests;
@@ -13,7 +15,7 @@ use windows::{
         },
         UI::{
             Input::KeyboardAndMouse::SetFocus,
-            Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
@@ -27,10 +29,7 @@ struct State {
 }
 
 fn state(hwnd: HWND) -> Option<*const State> {
-    let mut value = 0;
-    unsafe { GetWindowSubclass(hwnd, Some(procedure), SUBCLASS, Some(&mut value)) }
-        .as_bool()
-        .then_some(value as *const State)
+    crate::subclass::data(hwnd, Some(procedure), SUBCLASS).map(|value| value as *const State)
 }
 
 pub(crate) fn install(hwnd: HWND) {
@@ -69,10 +68,36 @@ fn covers(target: RECT, obstacle: RECT) -> bool {
         && area >= width * height / 3
 }
 
+/// Whether `hwnd` is cloaked: on another virtual desktop, or hidden by
+/// the system though visible to it.
+pub(crate) fn cloaked(hwnd: HWND) -> bool {
+    let mut cloak = 0u32;
+    let _ =
+        unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloak as *mut u32).cast(), 4) };
+    cloak != 0
+}
+
+/// Whether a topmost window above `hwnd` covers it.
 fn obstructed(hwnd: HWND) -> bool {
+    covered_by(hwnd, true)
+}
+
+/// Whether an application's window above `hwnd` covers it: one opened
+/// or used after it, shown over the middle of it and at least a third of
+/// it. Topmost windows, tool windows and click-through overlays (a
+/// game's or a graphics driver's, often as large as the display) do not
+/// count: they float over everything.
+pub(crate) fn covered(hwnd: HWND) -> bool {
+    covered_by(hwnd, false)
+}
+
+/// Whether a window above `hwnd` covers it: a topmost one (`topmost`),
+/// or an application's ordinary one.
+fn covered_by(hwnd: HWND, topmost: bool) -> bool {
     struct Search {
         target: HWND,
         bounds: RECT,
+        topmost: bool,
         found: bool,
     }
     unsafe extern "system" fn visit(candidate: HWND, context: LPARAM) -> BOOL {
@@ -81,9 +106,15 @@ fn obstructed(hwnd: HWND) -> bool {
             return false.into();
         }
         unsafe {
+            let style = GetWindowLongPtrW(candidate, GWL_EXSTYLE) as u32;
+            let kind = if search.topmost {
+                style & WS_EX_TOPMOST.0 != 0
+            } else {
+                style & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0) == 0
+            };
             if !IsWindowVisible(candidate).as_bool()
                 || IsIconic(candidate).as_bool()
-                || GetWindowLongPtrW(candidate, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
+                || !kind
                 || GetAncestor(candidate, GA_ROOTOWNER) == search.target
             {
                 return true.into();
@@ -105,6 +136,7 @@ fn obstructed(hwnd: HWND) -> bool {
     let mut search = Search {
         target: hwnd,
         bounds: RECT::default(),
+        topmost,
         found: false,
     };
     unsafe {
@@ -145,6 +177,47 @@ fn raise_if_obstructed(hwnd: HWND) {
                 (*state).raised.set(false);
             }
         }
+    }
+}
+
+/// Whether `hwnd` is currently in a temporary obstruction-driven topmost
+/// elevation (rather than pinned on top by the user).
+pub(crate) fn temporarily_raised(hwnd: HWND) -> bool {
+    state(hwnd).is_some_and(|state| unsafe { (*state).raised.get() })
+}
+
+/// Clears any temporary topmost flag before another subsystem lowers `hwnd`.
+pub(crate) fn clear_temporary(hwnd: HWND) {
+    if let Some(state) = state(hwnd) {
+        unsafe { (*state).raised.set(false) };
+    }
+}
+
+/// Re-applies temporary topmost elevation if `hwnd` is the foreground window
+/// and obstructed by another topmost window.
+pub(crate) fn refresh_obstruction(hwnd: HWND) {
+    if unsafe { GetForegroundWindow() } == hwnd {
+        raise_if_obstructed(hwnd);
+    }
+}
+
+/// Keeps `hwnd` above other windows (`on`), or returns it to the normal
+/// level. The choice ends a temporary elevation: losing activation or
+/// hiding no longer lowers the window.
+pub(crate) fn keep_on_top(hwnd: HWND, on: bool) -> windows::core::Result<()> {
+    if let Some(state) = state(hwnd) {
+        unsafe { (*state).raised.set(false) };
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
     }
 }
 

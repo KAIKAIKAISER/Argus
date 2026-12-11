@@ -4,6 +4,7 @@
 //! are explicit fields; raw errors, command
 //! arguments, account names, machine names and network addresses are excluded.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{fs::File, io::Read};
 
@@ -23,8 +24,9 @@ use windows::core::{PCWSTR, w};
 /// One line about the system Argus runs on.
 pub fn log_environment(elevated: bool) {
     log::info!(
-        "environment: {}, renderer {}, {} ({}), language {}",
-        windows_version(),
+        "environment: {}, arch {}, renderer {}, {} ({}), language {}",
+        windows_version().unwrap_or("unknown"),
+        std::env::consts::ARCH,
         "GPUI",
         if elevated {
             "administrator"
@@ -37,7 +39,12 @@ pub fn log_environment(elevated: bool) {
 }
 
 /// "Windows 11 24H2 (build 26100.4061)".
-fn windows_version() -> String {
+pub(crate) fn windows_version() -> Option<&'static str> {
+    static VERSION: OnceLock<Option<String>> = OnceLock::new();
+    VERSION.get_or_init(read_windows_version).as_deref()
+}
+
+fn read_windows_version() -> Option<String> {
     const KEY: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
     let text = |name: PCWSTR| {
         let mut buf = [0u16; 64];
@@ -72,7 +79,7 @@ fn windows_version() -> String {
     .is_ok();
     let build = text(w!("CurrentBuild"))
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_default();
+        .filter(|&build| build > 0)?;
     let name = if build >= 22000 {
         "Windows 11"
     } else {
@@ -87,7 +94,7 @@ fn windows_version() -> String {
     } else {
         String::new()
     };
-    format!("{name}{release} (build {build}{ubr})")
+    Some(format!("{name}{release} (build {build}{ubr})"))
 }
 
 /// Whether the account has a split token (UAC) and which half Argus runs with:
@@ -160,29 +167,24 @@ pub fn log_hardware_once(s: &Snapshot) {
         return;
     }
     let hw = &s.hardware;
-    let temperature = if hw.thermal.is_empty() {
-        "none (no ACPI thermal zone)".to_string()
-    } else {
-        format!("ACPI thermal zones {}", hw.thermal.len())
-    };
     let power = match (hw.power.package, hw.power.cores) {
         (Some(_), Some(_)) => "package and cores",
         (Some(_), None) => "package",
         (None, Some(_)) => "cores",
         (None, None) => "none",
     };
+    let clock = hw
+        .cpu_mhz
+        .map_or_else(|| "unavailable".to_owned(), |mhz| format!("{mhz} MHz"));
+    let clocks_read = hw.core_mhz.iter().filter(|mhz| **mhz > 0).count();
     log::info!(
-        "cpu: model=\"{}\"; family={}; model_id={}; stepping={}; {} logical; temperature: {temperature}; RAPL power: {power}; clock: {}",
+        "cpu: model=\"{}\"; family={}; model_id={}; stepping={}; {} logical; CPU power: {power}; clock: {clock}; per-processor clocks: {clocks_read}/{}",
         hardware_label(&hw.cpu.name),
         hw.cpu.family,
         hw.cpu.model,
         hw.cpu.stepping,
         hw.cpu.logical,
-        if hw.core_mhz.is_empty() {
-            "total only"
-        } else {
-            "per processor"
-        },
+        hw.cpu.logical,
     );
     for (index, g) in hw.gpus.iter().enumerate() {
         let power = if g.board_power.is_some() {
@@ -202,7 +204,7 @@ pub fn log_hardware_once(s: &Snapshot) {
             "none"
         };
         log::info!(
-            "gpu: {}; model=\"{}\"; temperature: {}; power: {power}; clock: {}; intel_integrated={}; kernel_sensor_supported={}",
+            "gpu: {}; model=\"{}\"; temperature: {}; power: {power}; clock: {}; intel_integrated={}; kernel_sensor_supported={}; low_power={}",
             index,
             hardware_label(&g.info.name),
             if g.temperature.is_some() {
@@ -213,6 +215,7 @@ pub fn log_hardware_once(s: &Snapshot) {
             if g.clock_mhz.is_some() { "yes" } else { "none" },
             g.info.intel_integrated,
             g.kernel_sensor_supported,
+            g.low_power,
         );
     }
     log::info!(
@@ -261,6 +264,7 @@ fn executable_fingerprint() -> std::io::Result<String> {
 /// them at start. Both checks can take a moment, so this runs on its own thread.
 pub fn log_privileged_state() {
     std::thread::spawn(|| {
+        argus_core::privilege::lower_current_thread_priority();
         // Test packages can share a release number. Hash the running image,
         // including a task-manager copy, off the UI and sampling threads.
         match executable_fingerprint() {
@@ -272,32 +276,34 @@ pub fn log_privileged_state() {
         }
         match argus_service::status() {
             Ok(s) => log::info!(
-                "privileged service: {}{}{}{}",
+                "privileged service: {}{}{}{}{}",
                 s.state,
+                // What a registered service lacks of its files.
+                s.damage
+                    .map(|damage| format!(" ({})", damage.log()))
+                    .unwrap_or_default(),
                 match &s.version {
                     Some(v) if v == env!("CARGO_PKG_VERSION") => " (same release version)",
                     Some(_) => " (other version)",
                     None => "",
                 },
-                if s.authorized || s.state == "notInstalled" {
-                    ""
-                } else {
+                // Only where the authorization record was read and says so.
+                if s.other_owner() {
                     ", authorized for another account"
+                } else {
+                    ""
                 },
                 argus_service::status_issue(&s)
                     .map(|issue| format!(", error: {issue}"))
                     .unwrap_or_default(),
             ),
-            Err(e) => log::warn!(
-                "privileged service status unavailable: {}",
-                argus_core::diagnostics::failure(&e)
-            ),
+            Err(e) => log::warn!("privileged service status unavailable: {}", e.diagnostic()),
         }
         match argus_service::taskmgr::status() {
             Ok(s) => log::info!("task manager replacement: {}", s.summary()),
             Err(e) => log::warn!(
                 "task manager replacement status unavailable: {}",
-                argus_core::diagnostics::failure(&e)
+                e.diagnostic()
             ),
         }
     });

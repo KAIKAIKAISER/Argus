@@ -3,40 +3,63 @@
 //! residency, temperature/fan/power/memory clock from the WDDM 2.4+ adapter
 //! perf data, and core clock/voltage from the 3D engine's node perf data.
 //! NVIDIA cards leave power out of that perf data; their board power comes
-//! from NVML (`nvml.rs`), matched to the adapter by PCI address.
+//! from NVML (`nvml.rs`), matched to the adapter by PCI address. The perf data
+//! and the vendor libraries are answered by the adapter's driver, which wakes
+//! an adapter that has powered down: `power.rs` decides when to ask.
 
+#[cfg(windows)]
+use std::collections::HashSet;
 use std::sync::Arc;
+#[cfg(windows)]
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTER_PERFDATACAPS, D3DKMT_ADAPTERADDRESS,
     D3DKMT_ADAPTERINFO, D3DKMT_ADAPTERREGISTRYINFO, D3DKMT_ADAPTERTYPE, D3DKMT_CLOSEADAPTER,
     D3DKMT_ENUMADAPTERS2, D3DKMT_NODE_PERFDATA, D3DKMT_NODEMETADATA, D3DKMT_QUERY_DEVICE_IDS,
     D3DKMT_QUERYADAPTERINFO, D3DKMT_QUERYSTATISTICS, D3DKMT_QUERYSTATISTICS_ADAPTER,
-    D3DKMT_QUERYSTATISTICS_NODE, D3DKMT_QUERYSTATISTICS_SEGMENT, D3DKMT_SEGMENTSIZEINFO,
-    D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics,
-    DXGK_ENGINE_TYPE, DXGK_ENGINE_TYPE_3D, DXGK_ENGINE_TYPE_COPY, DXGK_ENGINE_TYPE_CRYPTO,
-    DXGK_ENGINE_TYPE_OVERLAY, DXGK_ENGINE_TYPE_SCENE_ASSEMBLY, DXGK_ENGINE_TYPE_VIDEO_DECODE,
-    DXGK_ENGINE_TYPE_VIDEO_ENCODE, DXGK_ENGINE_TYPE_VIDEO_PROCESSING, KMTQAITYPE_ADAPTERADDRESS,
-    KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_ADAPTERPERFDATA_CAPS, KMTQAITYPE_ADAPTERREGISTRYINFO,
-    KMTQAITYPE_ADAPTERTYPE, KMTQAITYPE_GETSEGMENTSIZE, KMTQAITYPE_NODEMETADATA,
+    D3DKMT_QUERYSTATISTICS_NODE, D3DKMT_QUERYSTATISTICS_SEGMENT, D3DKMT_SEGMENTGROUPSIZEINFO,
+    D3DKMT_SEGMENTSIZEINFO, D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTQueryAdapterInfo,
+    D3DKMTQueryStatistics, DXGK_ENGINE_TYPE, DXGK_ENGINE_TYPE_3D, DXGK_ENGINE_TYPE_COPY,
+    DXGK_ENGINE_TYPE_CRYPTO, DXGK_ENGINE_TYPE_OVERLAY, DXGK_ENGINE_TYPE_SCENE_ASSEMBLY,
+    DXGK_ENGINE_TYPE_VIDEO_DECODE, DXGK_ENGINE_TYPE_VIDEO_ENCODE,
+    DXGK_ENGINE_TYPE_VIDEO_PROCESSING, KMTQAITYPE_ADAPTERADDRESS, KMTQAITYPE_ADAPTERPERFDATA,
+    KMTQAITYPE_ADAPTERPERFDATA_CAPS, KMTQAITYPE_ADAPTERREGISTRYINFO, KMTQAITYPE_ADAPTERTYPE,
+    KMTQAITYPE_GETSEGMENTGROUPSIZE, KMTQAITYPE_GETSEGMENTSIZE, KMTQAITYPE_NODEMETADATA,
     KMTQAITYPE_NODEPERFDATA, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, KMTQUERYADAPTERINFOTYPE,
 };
+#[cfg(windows)]
 use windows::Win32::Foundation::LUID;
 
+#[cfg(windows)]
 use super::nvml::Nvml;
+#[cfg(windows)]
 use super::query::Retry;
-use super::vendor_gpu::{GpuPowerSource, Pci, VendorGpu};
+use super::vendor_gpu::GpuPowerSource;
+#[cfg(windows)]
+use super::vendor_gpu::{Pci, VendorGpu};
+#[cfg(windows)]
+use crate::diagnostics::{startup_native, startup_phase};
+#[cfg(windows)]
+use crate::gpu_process::{GpuAdapters, GpuMemoryLayout, pretty_engine};
+#[cfg(windows)]
 use crate::util::from_wide;
 mod metadata;
+#[cfg(windows)]
+mod power;
 pub use metadata::DirectXInfo;
+#[cfg(windows)]
+use power::Access;
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct GpuInfo {
     /// Adapter LUID as a string.
     pub id: String,
+    #[serde(skip)]
+    pub(crate) history_id: Option<String>,
     pub name: String,
     pub dedicated_total: u64,
     pub shared_total: u64,
@@ -50,33 +73,51 @@ pub struct GpuInfo {
     pub direct_x: Option<DirectXInfo>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GpuUtilSource {
+    #[default]
     Windows,
     Process,
     Nvml,
 }
 
+impl GpuUtilSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::Process => "process",
+            Self::Nvml => "nvml",
+        }
+    }
+}
+
 /// Each node owns its baseline: zero is valid and a failed query breaks the pair.
+#[cfg(windows)]
 #[derive(Default)]
-struct NodeCounter(Option<(i64, Instant)>);
+pub(super) struct NodeCounter(Option<(i64, Instant)>);
+#[cfg(windows)]
 impl NodeCounter {
-    fn sample(&mut self, running: Option<i64>, now: Instant) -> Option<f32> {
+    pub(super) fn sample(&mut self, running: Option<i64>, now: Instant) -> Option<f32> {
+        const MAX_INTERVAL_SECS: f64 = 35.0;
         let Some(running) = running.filter(|v| *v >= 0) else {
             self.0 = None;
             return None;
         };
         let previous = self.0.replace((running, now));
         let (before, at) = previous?;
-        let ticks = now.checked_duration_since(at)?.as_secs_f64() * 1e7;
+        let secs = now.checked_duration_since(at)?.as_secs_f64();
+        if secs <= 0.0 || secs > MAX_INTERVAL_SECS {
+            return None;
+        }
+        let ticks = secs * 1e7;
         let delta = running.checked_sub(before).filter(|v| *v >= 0)?;
-        (ticks > 0.0).then(|| (delta as f64 / ticks * 100.0).min(100.0) as f32)
+        Some((delta as f64 / ticks * 100.0).min(100.0) as f32)
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct GpuStats {
     pub info: Arc<GpuInfo>,
     /// Busiest engine, supplemented by process and GPU-core telemetry, 0–100.
@@ -84,10 +125,13 @@ pub struct GpuStats {
     pub util_source: GpuUtilSource,
     /// Per engine name, aligned with `info.engines`.
     pub engines: Vec<f32>,
+    #[serde(deserialize_with = "crate::serde_intern::flex_u64")]
     pub dedicated_used: u64,
+    #[serde(deserialize_with = "crate::serde_intern::flex_u64")]
     pub shared_used: u64,
     /// °C.
     pub temperature: Option<f32>,
+    #[serde(deserialize_with = "crate::serde_intern::flex_opt_u32")]
     pub fan_rpm: Option<u32>,
     /// Percent of the board's power budget.
     pub power: Option<f32>,
@@ -105,6 +149,57 @@ pub struct GpuStats {
     pub kernel_sensor_state: Option<super::SensorState>,
     pub kernel_sensor_supported: bool,
     pub integrated_sensors: Option<super::IntegratedGpuSensors>,
+    /// The adapter has powered down (the idle discrete GPU of a hybrid
+    /// laptop). Its driver is not asked meanwhile, so the readings that come
+    /// from the driver are absent; the engine's highest clock, as last
+    /// reported, stays.
+    pub low_power: bool,
+}
+
+/// What only the adapter's driver or its vendor library reports, as of the
+/// moment it was asked. The engine's highest clock describes the adapter
+/// instead and is kept apart (`hold`).
+#[cfg(windows)]
+#[derive(Clone, Default)]
+struct DriverReadings {
+    temperature: Option<f32>,
+    fan_rpm: Option<u32>,
+    power: Option<f32>,
+    board_power: Option<f32>,
+    board_power_limit: Option<f32>,
+    power_source: Option<GpuPowerSource>,
+    clock_mhz: Option<f32>,
+    voltage_mv: Option<u32>,
+    memory_clock_mhz: Option<f32>,
+}
+
+#[cfg(windows)]
+impl DriverReadings {
+    fn of(stats: &GpuStats) -> Self {
+        Self {
+            temperature: stats.temperature,
+            fan_rpm: stats.fan_rpm,
+            power: stats.power,
+            board_power: stats.board_power,
+            board_power_limit: stats.board_power_limit,
+            power_source: stats.power_source,
+            clock_mhz: stats.clock_mhz,
+            voltage_mv: stats.voltage_mv,
+            memory_clock_mhz: stats.memory_clock_mhz,
+        }
+    }
+
+    fn apply(&self, stats: &mut GpuStats) {
+        stats.temperature = self.temperature;
+        stats.fan_rpm = self.fan_rpm;
+        stats.power = self.power;
+        stats.board_power = self.board_power;
+        stats.board_power_limit = self.board_power_limit;
+        stats.power_source = self.power_source;
+        stats.clock_mhz = self.clock_mhz;
+        stats.voltage_mv = self.voltage_mv;
+        stats.memory_clock_mhz = self.memory_clock_mhz;
+    }
 }
 
 impl GpuStats {
@@ -125,10 +220,12 @@ impl GpuStats {
     }
 }
 
+#[cfg(windows)]
 struct Adapter {
     handle: u32,
     luid: LUID,
     info: Arc<GpuInfo>,
+    memory: GpuMemoryLayout,
     /// Engine index (into `info.engines`) for every node.
     node_engine: Vec<usize>,
     prev_running: Vec<NodeCounter>,
@@ -139,18 +236,60 @@ struct Adapter {
     node_3d: Option<u32>,
     /// PCI bus and device number.
     pci: Option<Pci>,
+    nvidia: bool,
+    /// The adapter's device, for its power state; None when PnP names none.
+    device: Option<power::Device>,
+    gate: power::Gate,
+    /// The driver readings of the last sample, shown while the driver is left
+    /// alone.
+    kept: DriverReadings,
+    /// The 3D engine's highest clock as last reported, MHz.
+    clock_max_mhz: Option<f32>,
+    /// The driver reported work that the engine counters do not show.
+    driver_busy: bool,
+    /// Consecutive ticks where all D3DKMT statistics queries failed (e.g. eGPU
+    /// removed or adapter reset).
+    failed_samples: u8,
 }
 
+/// The engine's highest clock is what the adapter can reach ("the max
+/// frequency the engine can normally reach while not overclocked"), not a
+/// reading of the moment: the last one its driver reported stands while the
+/// driver is not asked, powered down or idle between reads, and while the
+/// query fails. Unknown until the driver first reports it; an adapter that
+/// starts powered down shows it once woken.
+#[cfg(windows)]
+fn hold(kept: &mut Option<f32>, read: Option<f32>) -> Option<f32> {
+    if read.is_some() {
+        *kept = read;
+    }
+    *kept
+}
+
+#[cfg(windows)]
 pub(crate) struct GpuTracker {
     adapters: Vec<Adapter>,
+    /// LUIDs of the adapters left out: software, display-only and compute-only
+    /// adapters, and LUIDs another source named that no enumeration returned.
+    ignored: HashSet<u64>,
     last: Option<Instant>,
     nvml: Option<Nvml>,
+    /// NVML is loaded with the first NVIDIA adapter that may be asked:
+    /// initializing it wakes every NVIDIA adapter.
+    nvml_due: bool,
+    /// Deferred NVML re-enumeration so refreshing adapters never wakes a D3-asleep NVIDIA GPU.
+    nvml_refresh_due: bool,
     vendor: VendorGpu,
+    vendor_telemetry: bool,
+    needs_refresh: bool,
+    empty_check_at: Instant,
 }
 
 // Adapter handles are process-wide kernel handles.
+#[cfg(windows)]
 unsafe impl Send for GpuTracker {}
 
+#[cfg(windows)]
 impl GpuTracker {
     pub(crate) fn node_engine(&self, luid: u64, node: u32) -> Option<usize> {
         self.adapters
@@ -160,32 +299,127 @@ impl GpuTracker {
             .get(node as usize)
             .copied()
     }
-    pub fn new() -> Self {
-        let adapters = enumerate();
-        // Only hardware adapters have a PCI address for NVML to match.
-        let nvml = adapters
-            .iter()
-            .any(|a| a.pci.is_some())
-            .then(Nvml::load)
-            .flatten();
+    /// The listed adapters, with how their memory is grouped, and the ignored ones.
+    pub(crate) fn adapters(&self) -> GpuAdapters {
+        GpuAdapters {
+            listed: self
+                .adapters
+                .iter()
+                .map(|a| (luid_key(a.luid), a.memory))
+                .collect(),
+            ignored: self.ignored.clone(),
+        }
+    }
+    pub fn new(excluded: &HashSet<u64>) -> Self {
+        Self::new_with_vendor(true, excluded)
+    }
+
+    pub(super) fn new_with_vendor(vendor_telemetry: bool, excluded: &HashSet<u64>) -> Self {
+        let (adapters, ignored) = startup_phase("gpu.enumerate", || enumerate(excluded))
+            .unwrap_or_else(|| (Vec::new(), excluded.clone()));
         Self {
             adapters,
+            ignored,
             last: None,
-            nvml,
-            vendor: VendorGpu::spawn(),
+            nvml: None,
+            nvml_due: vendor_telemetry,
+            nvml_refresh_due: false,
+            vendor: if vendor_telemetry {
+                VendorGpu::spawn()
+            } else {
+                VendorGpu::inactive()
+            },
+            vendor_telemetry,
+            needs_refresh: false,
+            empty_check_at: Instant::now(),
         }
     }
 
-    pub fn sample(&mut self) -> Vec<GpuStats> {
-        let now = Instant::now();
-        let vendor = self.vendor.sample(
-            self.last
-                .map(|at| now.duration_since(at))
-                .unwrap_or_default(),
-        );
-        self.last = Some(now);
+    pub(crate) fn needs_refresh(&self) -> bool {
+        const EMPTY_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
+        self.needs_refresh
+            || (self.adapters.is_empty() && self.empty_check_at.elapsed() >= EMPTY_RECHECK)
+    }
 
-        self.adapters
+    /// Enumerates the adapters again after another source named `unknown`
+    /// LUIDs, an adapter stopped answering (e.g. eGPU removal or TDR), or a
+    /// zero-GPU periodic hot-plug check elapsed. Adapters still present keep
+    /// their handles and counter baselines; LUIDs of `unknown` that this
+    /// enumeration does not return either are ignored from now on.
+    pub(crate) fn refresh(&mut self, unknown: &HashSet<u64>, excluded: &HashSet<u64>) {
+        let had_refresh_trigger = self.needs_refresh;
+        self.needs_refresh = false;
+        self.empty_check_at = Instant::now();
+        let Some((found, mut ignored)) = enumerate(excluded) else {
+            crate::diagnostics::warn("gpu.enumerate", "adapters could not be enumerated again");
+            return;
+        };
+        let previous = std::mem::take(&mut self.adapters);
+        let prev_luids: Vec<u64> = previous.iter().map(|a| luid_key(a.luid)).collect();
+        // Drop adapters whose kernel handle stopped answering (e.g. same-LUID TDR)
+        // before reconcile so fresh handles from `found` replace them cleanly.
+        let mut live_previous = Vec::with_capacity(previous.len());
+        let mut had_dead = false;
+        for adapter in previous {
+            if adapter.failed_samples >= 2 {
+                had_dead = true;
+                close(adapter.handle, adapter.luid);
+            } else {
+                live_previous.push(adapter);
+            }
+        }
+        let (adapters, closed) = reconcile(live_previous, found, |a| luid_key(a.luid));
+        for adapter in closed {
+            close(adapter.handle, adapter.luid);
+        }
+        self.adapters = adapters;
+        let next_luids: Vec<u64> = self.adapters.iter().map(|a| luid_key(a.luid)).collect();
+        let changed = prev_luids != next_luids;
+        let listed: HashSet<u64> = next_luids.into_iter().collect();
+        ignored.extend(unknown.iter().filter(|luid| !listed.contains(luid)));
+        self.ignored = ignored;
+        // Defer NVML re-enumeration to the next `Access::Read` on an NVIDIA
+        // adapter so refreshing never wakes a D3-asleep dGPU.
+        if changed || had_dead || had_refresh_trigger {
+            if self.nvml.is_some() {
+                self.nvml_refresh_due = true;
+            } else {
+                self.nvml_due = self.vendor_telemetry;
+            }
+            if self.vendor_telemetry {
+                self.vendor.refresh();
+            }
+        }
+        if changed || had_dead || !unknown.is_empty() {
+            log::info!(
+                target: "argus_diagnostics",
+                "gpu adapters enumerated again; listed={}; ignored={}",
+                self.adapters.len(),
+                self.ignored.len()
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget(&mut self) {
+        for adapter in std::mem::take(&mut self.adapters) {
+            close(adapter.handle, adapter.luid);
+        }
+    }
+
+    pub(crate) fn sample(&mut self, busy_luids: super::BusyGpuSet<'_>) -> Vec<GpuStats> {
+        let now = Instant::now();
+        let interval = self
+            .last
+            .map(|at| now.saturating_duration_since(at))
+            .unwrap_or_default();
+        self.last = Some(now);
+        let mut any_dead = false;
+
+        // The graphics kernel's own statistics first: they show whether an
+        // adapter is in use, which decides whether its driver is asked.
+        let mut samples: Vec<(GpuStats, Access)> = self
+            .adapters
             .iter_mut()
             .map(|a| {
                 let mut stats = GpuStats {
@@ -209,15 +443,12 @@ impl GpuTracker {
                     kernel_sensor_state: None,
                     kernel_sensor_supported: false,
                     integrated_sensors: None,
+                    low_power: false,
                 };
+                let mut any_ok = false;
                 for (node, prev) in a.prev_running.iter_mut().enumerate() {
-                    let mut q = statistics_query(D3DKMT_QUERYSTATISTICS_NODE, a.luid);
-                    q.Anonymous.QueryNode.NodeId = node as u32;
-                    let running = if unsafe { D3DKMTQueryStatistics(&raw mut q) }.0 >= 0 {
-                        Some(unsafe { q.QueryResult.NodeInformation.GlobalInformation.RunningTime })
-                    } else {
-                        None
-                    };
+                    let running = node_running_time("gpu.node-statistics", a.luid, node as u32);
+                    any_ok |= running.is_some();
                     if let Some(pct) = prev.sample(running, Instant::now()) {
                         let e = a.node_engine[node];
                         stats.engines[e] = stats.engines[e].max(pct);
@@ -228,9 +459,16 @@ impl GpuTracker {
                 for seg in 0..a.segments {
                     let mut q = statistics_query(D3DKMT_QUERYSTATISTICS_SEGMENT, a.luid);
                     q.Anonymous.QuerySegment.SegmentId = seg;
-                    if unsafe { D3DKMTQueryStatistics(&raw mut q) }.0 < 0 {
+                    if startup_native(
+                        "gpu.segment-statistics",
+                        luid_key(a.luid),
+                        seg,
+                        || unsafe { D3DKMTQueryStatistics(&raw mut q) }.0,
+                    ) < 0
+                    {
                         continue;
                     }
+                    any_ok = true;
                     let info = unsafe { &q.QueryResult.SegmentInformation };
                     if info.Aperture != 0 {
                         stats.shared_used += info.BytesResident;
@@ -238,68 +476,164 @@ impl GpuTracker {
                         stats.dedicated_used += info.BytesResident;
                     }
                 }
+                if !any_ok && (!a.prev_running.is_empty() || a.segments > 0) {
+                    a.failed_samples = a.failed_samples.saturating_add(1);
+                    if a.failed_samples >= 2 {
+                        any_dead = true;
+                    }
+                } else {
+                    a.failed_samples = 0;
+                }
 
-                if let Some(perf) = a.perf_query.query(now, || {
-                    let mut perf = D3DKMT_ADAPTER_PERFDATA::default();
-                    query_info(a.handle, KMTQAITYPE_ADAPTERPERFDATA, &mut perf).then_some(perf)
-                }) {
-                    stats.temperature =
-                        (perf.Temperature > 0).then(|| perf.Temperature as f32 / 10.0);
-                    stats.fan_rpm = (perf.FanRPM > 0).then_some(perf.FanRPM);
-                    stats.power = (perf.Power > 0).then(|| perf.Power as f32 / 10.0);
-                    stats.memory_clock_mhz = mhz(perf.MemoryFrequency);
-                }
-                if let (Some(nvml), Some((bus, device, function))) = (&self.nvml, a.pci) {
-                    (stats.board_power, stats.board_power_limit) =
-                        nvml.power(bus, device, function);
-                    stats.power_source = stats.board_power.map(|_| GpuPowerSource::Nvml);
-                    if let Some(util) = nvml.utilization(bus, device, function) {
-                        stats.include_usage(util, GpuUtilSource::Nvml);
-                    }
-                }
-                if let Some(node) = a.node_3d
-                    && let Some(perf) = a.node_perf_query.query(now, || {
-                        let mut perf = D3DKMT_NODE_PERFDATA {
-                            NodeOrdinal: node,
-                            ..Default::default()
-                        };
-                        query_info(a.handle, KMTQAITYPE_NODEPERFDATA, &mut perf).then_some(perf)
-                    })
-                {
-                    stats.clock_mhz = mhz(perf.Frequency);
-                    stats.clock_max_mhz = mhz(perf.MaxFrequency);
-                    stats.voltage_mv = (perf.Voltage > 0).then_some(perf.Voltage);
-                }
-                if let Some((_, reading)) = vendor.iter().find(|(pci, _)| Some(*pci) == a.pci) {
-                    if reading.watts.is_some() {
-                        stats.board_power = reading.watts;
-                        stats.board_power_limit = reading.limit;
-                        stats.power_source = reading.source;
-                    }
-                    stats.temperature = stats.temperature.or(reading.temperature);
-                    stats.clock_mhz = stats.clock_mhz.or(reading.clock.map(|v| v as f32));
-                    stats.memory_clock_mhz = stats
-                        .memory_clock_mhz
-                        .or(reading.memory_clock.map(|v| v as f32));
-                    stats.voltage_mv = stats.voltage_mv.or(reading.voltage);
-                }
-                stats
+                let busy = a.driver_busy || busy_luids.contains(luid_key(a.luid));
+                let access = a
+                    .gate
+                    .sample(a.device.as_ref(), stats.util > 0.0, busy, now);
+                (stats, access)
             })
-            .collect()
+            .collect();
+
+        let asked = self
+            .adapters
+            .iter()
+            .zip(&samples)
+            .filter(|(_, (_, access))| *access == Access::Read)
+            .filter_map(|(a, _)| a.pci)
+            .collect();
+        let vendor = self.vendor.sample(interval, asked);
+
+        for (a, (stats, access)) in self.adapters.iter_mut().zip(&mut samples) {
+            match access {
+                Access::Asleep => {
+                    a.kept = DriverReadings::default();
+                    a.driver_busy = false;
+                    stats.low_power = true;
+                    stats.clock_max_mhz = hold(&mut a.clock_max_mhz, None);
+                    continue;
+                }
+                Access::Keep => a.kept.apply(stats),
+                Access::Read => {
+                    if let Some(perf) = a.perf_query.query(now, || {
+                        let mut perf = D3DKMT_ADAPTER_PERFDATA::default();
+                        query_info(a.handle, KMTQAITYPE_ADAPTERPERFDATA, &mut perf).then_some(perf)
+                    }) {
+                        stats.temperature = adapter_temperature(perf.Temperature);
+                        stats.fan_rpm = fan_rpm(perf.FanRPM);
+                        stats.power = (perf.Power > 0).then(|| perf.Power as f32 / 10.0);
+                        stats.memory_clock_mhz = mhz(perf.MemoryFrequency);
+                    }
+                    a.driver_busy = false;
+                    if a.nvidia {
+                        if std::mem::take(&mut self.nvml_due) {
+                            self.nvml = Nvml::load();
+                            self.nvml_refresh_due = false;
+                        } else if std::mem::take(&mut self.nvml_refresh_due)
+                            && let Some(nvml) = &mut self.nvml
+                        {
+                            nvml.refresh();
+                        }
+                    }
+                    if let (Some(nvml), Some((bus, device, function))) = (&self.nvml, a.pci) {
+                        (stats.board_power, stats.board_power_limit) =
+                            nvml.power(bus, device, function);
+                        stats.power_source = stats.board_power.map(|_| GpuPowerSource::Nvml);
+                        if let Some(util) = nvml.utilization(bus, device, function) {
+                            stats.include_usage(util, GpuUtilSource::Nvml);
+                            // Compute work can be missing from the engine
+                            // counters; it is no reason to stop asking.
+                            a.driver_busy = util > 0.0;
+                        }
+                    }
+                    if let Some(node) = a.node_3d
+                        && let Some(perf) = a.node_perf_query.query(now, || {
+                            let mut perf = D3DKMT_NODE_PERFDATA {
+                                NodeOrdinal: node,
+                                ..Default::default()
+                            };
+                            query_info(a.handle, KMTQAITYPE_NODEPERFDATA, &mut perf).then_some(perf)
+                        })
+                    {
+                        stats.clock_mhz = mhz(perf.Frequency);
+                        stats.clock_max_mhz = mhz(perf.MaxFrequency);
+                        stats.voltage_mv = (perf.Voltage > 0).then_some(perf.Voltage);
+                    }
+                }
+            }
+            // The vendor worker answers a round late: its readings also reach
+            // a sample that asks for none itself.
+            if let Some((_, reading)) = vendor.iter().find(|(pci, _)| Some(*pci) == a.pci) {
+                if reading.watts.is_some() {
+                    stats.board_power = reading.watts;
+                    stats.board_power_limit = reading.limit;
+                    stats.power_source = reading.source;
+                }
+                stats.temperature = stats.temperature.or(reading.temperature);
+                stats.clock_mhz = stats.clock_mhz.or(reading.clock.map(|v| v as f32));
+                stats.memory_clock_mhz = stats
+                    .memory_clock_mhz
+                    .or(reading.memory_clock.map(|v| v as f32));
+                stats.voltage_mv = stats.voltage_mv.or(reading.voltage);
+            }
+            stats.clock_max_mhz = hold(&mut a.clock_max_mhz, stats.clock_max_mhz);
+            a.kept = DriverReadings::of(stats);
+        }
+        if any_dead || self.nvml.as_ref().is_some_and(Nvml::take_gpu_lost) {
+            self.needs_refresh = true;
+        }
+        samples.into_iter().map(|(stats, _)| stats).collect()
     }
 }
 
+#[cfg(windows)]
 impl Drop for GpuTracker {
     fn drop(&mut self) {
         for a in &self.adapters {
-            let close = D3DKMT_CLOSEADAPTER { hAdapter: a.handle };
-            unsafe {
-                let _ = D3DKMTCloseAdapter(&close);
-            }
+            close(a.handle, a.luid);
         }
     }
 }
 
+#[cfg(windows)]
+fn close(handle: u32, luid: LUID) {
+    let close = D3DKMT_CLOSEADAPTER { hAdapter: handle };
+    startup_native(
+        "gpu.close-adapter",
+        luid_key(luid),
+        0,
+        || unsafe { D3DKMTCloseAdapter(&close) }.0,
+    );
+}
+
+/// The adapters of a new enumeration in its order, each one taken from
+/// `previous` when it is there (its handle and counter baselines stay), and
+/// the adapters to close: the new duplicates and those that are gone.
+#[cfg(any(windows, test))]
+pub(super) fn reconcile<T>(
+    mut previous: Vec<T>,
+    found: Vec<T>,
+    key: impl Fn(&T) -> u64,
+) -> (Vec<T>, Vec<T>) {
+    let mut adapters = Vec::with_capacity(found.len());
+    let mut closed = Vec::new();
+    for adapter in found {
+        match previous.iter().position(|kept| key(kept) == key(&adapter)) {
+            Some(index) => {
+                adapters.push(previous.swap_remove(index));
+                closed.push(adapter);
+            }
+            None => adapters.push(adapter),
+        }
+    }
+    closed.extend(previous);
+    (adapters, closed)
+}
+
+#[cfg(windows)]
+pub(super) fn luid_key(luid: LUID) -> u64 {
+    (u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart)
+}
+
+#[cfg(windows)]
 fn statistics_query(
     kind: windows::Wdk::Graphics::Direct3D::D3DKMT_QUERYSTATISTICS_TYPE,
     luid: LUID,
@@ -311,6 +645,35 @@ fn statistics_query(
     q
 }
 
+#[cfg(windows)]
+pub(super) fn adapter_statistics(phase: &'static str, luid: LUID) -> Option<(u32, u32)> {
+    let mut stats = statistics_query(D3DKMT_QUERYSTATISTICS_ADAPTER, luid);
+    if startup_native(phase, luid_key(luid), 0, || {
+        unsafe { D3DKMTQueryStatistics(&raw mut stats) }.0
+    }) >= 0
+    {
+        let i = unsafe { &stats.QueryResult.AdapterInformation };
+        Some((i.NodeCount, i.NbSegments))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn node_running_time(phase: &'static str, luid: LUID, node: u32) -> Option<i64> {
+    let mut q = statistics_query(D3DKMT_QUERYSTATISTICS_NODE, luid);
+    q.Anonymous.QueryNode.NodeId = node;
+    if startup_native(phase, luid_key(luid), node, || {
+        unsafe { D3DKMTQueryStatistics(&raw mut q) }.0
+    }) >= 0
+    {
+        Some(unsafe { q.QueryResult.NodeInformation.GlobalInformation.RunningTime })
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
 fn query_info<T>(handle: u32, kind: KMTQUERYADAPTERINFOTYPE, data: &mut T) -> bool {
     let mut q = D3DKMT_QUERYADAPTERINFO {
         hAdapter: handle,
@@ -318,62 +681,122 @@ fn query_info<T>(handle: u32, kind: KMTQUERYADAPTERINFOTYPE, data: &mut T) -> bo
         pPrivateDriverData: (data as *mut T).cast(),
         PrivateDriverDataSize: std::mem::size_of::<T>() as u32,
     };
-    unsafe { D3DKMTQueryAdapterInfo(&mut q) }.0 >= 0
+    startup_native(
+        "gpu.adapter-info",
+        u64::from(handle),
+        kind.0 as u32,
+        || unsafe { D3DKMTQueryAdapterInfo(&mut q) }.0,
+    ) >= 0
 }
 
-fn enumerate() -> Vec<Adapter> {
-    let mut e = D3DKMT_ENUMADAPTERS2 {
-        NumAdapters: 0,
-        pAdapters: std::ptr::null_mut(),
-    };
-    if unsafe { D3DKMTEnumAdapters2(&mut e) }.0 < 0 || e.NumAdapters == 0 {
-        return Vec::new();
+/// Open handles to every adapter; None when they could not be listed.
+#[cfg(windows)]
+fn adapter_list() -> Option<Vec<D3DKMT_ADAPTERINFO>> {
+    // The count can change between the two calls while an adapter starts or
+    // stops, as during a driver update; the second call then fails.
+    for _ in 0..3 {
+        let mut e = D3DKMT_ENUMADAPTERS2 {
+            NumAdapters: 0,
+            pAdapters: std::ptr::null_mut(),
+        };
+        if startup_native(
+            "gpu.enumerate-count",
+            0,
+            0,
+            || unsafe { D3DKMTEnumAdapters2(&mut e) }.0,
+        ) < 0
+        {
+            return None;
+        }
+        if e.NumAdapters == 0 {
+            return Some(Vec::new());
+        }
+        let mut list = vec![D3DKMT_ADAPTERINFO::default(); e.NumAdapters as usize];
+        e.pAdapters = list.as_mut_ptr();
+        if startup_native(
+            "gpu.enumerate-adapters",
+            0,
+            0,
+            || unsafe { D3DKMTEnumAdapters2(&mut e) }.0,
+        ) >= 0
+        {
+            list.truncate(e.NumAdapters as usize);
+            return Some(list);
+        }
     }
-    let mut list = vec![D3DKMT_ADAPTERINFO::default(); e.NumAdapters as usize];
-    e.pAdapters = list.as_mut_ptr();
-    if unsafe { D3DKMTEnumAdapters2(&mut e) }.0 < 0 {
-        return Vec::new();
-    }
-    list.truncate(e.NumAdapters as usize);
+    None
+}
 
+/// The adapters to list and the LUIDs of the others; None when the adapters
+/// could not be enumerated. `excluded` carries adapters owned by another class
+/// (such as NPUs) so neither hybrid WDDM drivers nor PDH engine counters fold
+/// them into the GPU list.
+#[cfg(windows)]
+fn enumerate(excluded: &HashSet<u64>) -> Option<(Vec<Adapter>, HashSet<u64>)> {
+    let list = adapter_list()?;
     let mut out = Vec::new();
-    let mut metadata = metadata::Metadata::new();
+    let mut ignored = excluded.clone();
+    if list.is_empty() {
+        return Some((Vec::new(), ignored));
+    }
+    let mut metadata = startup_phase("gpu.metadata", metadata::Metadata::new);
     for a in list {
-        match describe(&a, &mut metadata) {
+        let key = luid_key(a.AdapterLuid);
+        let adapter = (!excluded.contains(&key))
+            .then(|| describe(&a, &mut metadata))
+            .flatten();
+        match adapter {
             Some(adapter) => out.push(adapter),
             None => {
-                let close = D3DKMT_CLOSEADAPTER {
-                    hAdapter: a.hAdapter,
-                };
-                unsafe {
-                    let _ = D3DKMTCloseAdapter(&close);
-                }
+                ignored.insert(key);
+                close(a.hAdapter, a.AdapterLuid);
             }
         }
     }
-    out
+    let adapters = task_manager_order(out, |(_, has_location)| *has_location)
+        .into_iter()
+        .map(|(adapter, _)| adapter)
+        .collect();
+    Some((adapters, ignored))
 }
 
-fn describe(a: &D3DKMT_ADAPTERINFO, metadata: &mut metadata::Metadata) -> Option<Adapter> {
+/// Orders enumerated adapters like Windows Task Manager: `D3DKMTEnumAdapters2`
+/// returns adapters in reverse arrival (LIFO) order, and Task Manager prepends
+/// hardware adapters that carry `DEVPKEY_Device_LocationInfo` while appending
+/// unlocated adapters.
+#[cfg(any(windows, test))]
+fn task_manager_order<T>(items: Vec<T>, has_location: impl Fn(&T) -> bool) -> Vec<T> {
+    let mut located = Vec::with_capacity(items.len());
+    let mut unlocated = Vec::new();
+    for item in items {
+        if has_location(&item) {
+            located.push(item);
+        } else {
+            unlocated.push(item);
+        }
+    }
+    located.reverse();
+    located.extend(unlocated);
+    located
+}
+
+#[cfg(windows)]
+fn describe(a: &D3DKMT_ADAPTERINFO, metadata: &mut metadata::Metadata) -> Option<(Adapter, bool)> {
     // Skip software renderers and display-only adapters (no engines to watch).
     let mut kind = D3DKMT_ADAPTERTYPE::default();
+    let mut adapter_type = 0;
     if query_info(a.hAdapter, KMTQAITYPE_ADAPTERTYPE, &mut kind) {
         let bits = unsafe { kind.Anonymous.Value };
+        log::info!(target: "argus_startup", "phase=gpu.adapter-type; instance={}; handle={}; bits=0x{bits:08X}", luid_key(a.AdapterLuid), a.hAdapter);
         let render = bits & 0x1 != 0;
         let software = bits & 0x4 != 0;
         if !render || software {
             return None;
         }
+        adapter_type = bits;
     }
 
-    let mut stats = statistics_query(D3DKMT_QUERYSTATISTICS_ADAPTER, a.AdapterLuid);
-    if unsafe { D3DKMTQueryStatistics(&raw mut stats) }.0 < 0 {
-        return None;
-    }
-    let (nodes, segments) = unsafe {
-        let i = &stats.QueryResult.AdapterInformation;
-        (i.NodeCount, i.NbSegments)
-    };
+    let (nodes, segments) = adapter_statistics("gpu.adapter-statistics", a.AdapterLuid)?;
 
     let mut registry: Box<D3DKMT_ADAPTERREGISTRYINFO> = Box::new(unsafe { std::mem::zeroed() });
     let name = if query_info(
@@ -388,6 +811,11 @@ fn describe(a: &D3DKMT_ADAPTERINFO, metadata: &mut metadata::Metadata) -> Option
 
     let mut sizes = D3DKMT_SEGMENTSIZEINFO::default();
     query_info(a.hAdapter, KMTQAITYPE_GETSEGMENTSIZE, &mut sizes);
+    let mut groups = D3DKMT_SEGMENTGROUPSIZEINFO::default();
+    let memory = memory_layout(
+        query_info(a.hAdapter, KMTQAITYPE_GETSEGMENTGROUPSIZE, &mut groups).then_some(&groups),
+    );
+    log::info!(target: "argus_startup", "phase=gpu.memory-groups; instance={}; local_mb={}; non_local_mb={}; layout={memory:?}", luid_key(a.AdapterLuid), groups.LocalMemory >> 20, groups.NonLocalMemory >> 20);
 
     let mut engines: Vec<String> = Vec::new();
     let mut node_engine = Vec::with_capacity(nodes as usize);
@@ -432,37 +860,108 @@ fn describe(a: &D3DKMT_ADAPTERINFO, metadata: &mut metadata::Metadata) -> Option
     let vendor = query_info(a.hAdapter, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, &mut ids)
         .then_some(ids.DeviceIds.VendorID);
     let driver = metadata.driver(luid);
-    Some(Adapter {
-        handle: a.hAdapter,
-        luid,
-        info: Arc::new(GpuInfo {
-            id: (((luid.HighPart as u32 as u64) << 32) | luid.LowPart as u64).to_string(),
-            name: if name.is_empty() { "GPU".into() } else { name },
-            dedicated_total: sizes.DedicatedVideoMemorySize,
-            shared_total: sizes.SharedSystemMemorySize,
-            engines,
-            temperature_max: (has_caps && caps.TemperatureMax > 0)
-                .then(|| caps.TemperatureMax as f32 / 10.0),
-            intel_integrated: processor_graphics(vendor, pci),
-            driver_version: driver.version,
-            driver_date: driver.date,
-            direct_x: metadata.direct_x(luid),
-        }),
-        node_engine,
-        node_3d,
-        prev_running: (0..nodes).map(|_| NodeCounter::default()).collect(),
-        segments,
-        perf_query: Retry::default(),
-        node_perf_query: Retry::default(),
-        pci,
-    })
+    let has_location = driver.has_location;
+    let powers_down = power::powers_down(adapter_type);
+    // Answers "why are there no sensor readings" for a GPU that was asleep.
+    log::info!(target: "argus::gpu", "gpu adapter: vendor=0x{:04X}; type=0x{adapter_type:08X}; powers down when idle: {}; power state: {}", vendor.unwrap_or(0), if powers_down { "yes" } else { "not reported" }, match driver.device.as_ref().map(power::Device::working) {
+        Some(Some(true)) => "D0",
+        Some(Some(false)) => "low power",
+        Some(None) => "unknown",
+        None => "no device",
+    });
+    Some((
+        Adapter {
+            handle: a.hAdapter,
+            luid,
+            info: Arc::new(GpuInfo {
+                history_id: driver
+                    .device
+                    .as_ref()
+                    .map(|device| device.instance_id())
+                    .or_else(|| pci.map(|(bus, dev, func)| format!("pci-{bus}-{dev}-{func}"))),
+                id: (((luid.HighPart as u32 as u64) << 32) | luid.LowPart as u64).to_string(),
+                name: if name.is_empty() { "GPU".into() } else { name },
+                dedicated_total: sizes.DedicatedVideoMemorySize,
+                shared_total: sizes.SharedSystemMemorySize,
+                engines,
+                temperature_max: max_temperature(has_caps, caps.TemperatureMax),
+                intel_integrated: processor_graphics(vendor, pci),
+                driver_version: driver.version,
+                driver_date: driver.date,
+                direct_x: metadata.direct_x(luid),
+            }),
+            memory,
+            node_engine,
+            node_3d,
+            prev_running: (0..nodes).map(|_| NodeCounter::default()).collect(),
+            segments,
+            perf_query: Retry::default(),
+            node_perf_query: Retry::default(),
+            pci,
+            // Without an ID, as before: any adapter with a PCI address may be one.
+            nvidia: pci.is_some() && vendor.is_none_or(|id| id == 0x10de),
+            device: driver.device,
+            gate: power::Gate::new(powers_down),
+            kept: DriverReadings::default(),
+            clock_max_mhz: None,
+            driver_busy: false,
+            failed_samples: 0,
+        },
+        has_location,
+    ))
 }
 
+#[cfg(any(windows, test))]
 fn processor_graphics(vendor: Option<u32>, pci: Option<Pci>) -> bool {
     vendor == Some(0x8086) && pci == Some((0, 2, 0))
 }
 
+/// A unified-memory (integrated) adapter puts all of its memory, the system
+/// memory it shares included, in the local budget group and has no non-local
+/// memory. Without the WDDM 2.0 query, the counters keep their discrete meaning.
+#[cfg(windows)]
+fn memory_layout(groups: Option<&D3DKMT_SEGMENTGROUPSIZEINFO>) -> GpuMemoryLayout {
+    match groups {
+        Some(groups) if groups.LocalMemory > 0 && groups.NonLocalMemory == 0 => {
+            GpuMemoryLayout::Unified
+        }
+        _ => GpuMemoryLayout::Discrete,
+    }
+}
+
+/// Live adapter temperature in °C from WDDM deci-Celsius (`0.1 °C`), rejecting
+/// zero ("not supported") and unpopulated all-ones sentinels (`0xFFFF`).
+#[cfg(any(windows, test))]
+fn adapter_temperature(deci_celsius: u32) -> Option<f32> {
+    (1..=2_000)
+        .contains(&deci_celsius)
+        .then_some(deci_celsius as f32 / 10.0)
+}
+
+/// Tachometer speed in RPM. Mobile GPUs whose fans belong to the laptop EC can
+/// expose `0xFFFF` (`65_535`) or `u32::MAX` in `D3DKMT_ADAPTER_PERFDATA.FanRPM`.
+#[cfg(any(windows, test))]
+fn fan_rpm(rpm: u32) -> Option<u32> {
+    (1..=20_000).contains(&rpm).then_some(rpm)
+}
+
+/// Thermal limit in °C from `D3DKMT_ADAPTER_PERFDATACAPS.TemperatureMax`. WDK
+/// defines deci-Celsius (`400..=1_500`, e.g. `1050` for `105 °C`), while some
+/// AMD drivers report whole °C directly (`40..=150`, e.g. `100` for `100 °C`).
+#[cfg(any(windows, test))]
+fn max_temperature(has_caps: bool, raw: u32) -> Option<f32> {
+    if !has_caps {
+        return None;
+    }
+    match raw {
+        40..=150 => Some(raw as f32),
+        400..=1_500 => Some(raw as f32 / 10.0),
+        _ => None,
+    }
+}
+
 /// Hz to MHz; drivers report 0 for "not supported".
+#[cfg(any(windows, test))]
 fn mhz(hz: u64) -> Option<f32> {
     (1_000_000..=100_000_000_000)
         .contains(&hz)
@@ -470,6 +969,7 @@ fn mhz(hz: u64) -> Option<f32> {
 }
 
 /// Drivers only fill FriendlyName for non-standard engines.
+#[cfg(windows)]
 fn engine_type_name(kind: DXGK_ENGINE_TYPE) -> &'static str {
     match kind {
         DXGK_ENGINE_TYPE_3D => "3D",
@@ -484,20 +984,6 @@ fn engine_type_name(kind: DXGK_ENGINE_TYPE) -> &'static str {
     }
 }
 
-/// `VideoDecode` -> `Video Decode`; numbered duplicates like `Copy_1` stay distinct.
-pub(crate) fn pretty_engine(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 4);
-    let mut prev_lower = false;
-    for c in raw.chars() {
-        if c.is_ascii_uppercase() && prev_lower {
-            out.push(' ');
-        }
-        prev_lower = c.is_ascii_lowercase();
-        out.push(c);
-    }
-    if out.is_empty() { "Engine".into() } else { out }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +994,92 @@ mod tests {
         assert_eq!(mhz(1_194_400_000), Some(1194.4));
         assert_eq!(mhz(0), None);
         assert_eq!(mhz(u64::MAX), None);
+    }
+
+    #[test]
+    fn task_manager_order_reverses_located_lifo_adapters_and_appends_unlocated_ones() {
+        let enumerated = vec![
+            ("dGPU", true),
+            ("virtual-a", false),
+            ("iGPU", true),
+            ("virtual-b", false),
+        ];
+        let ordered: Vec<&str> = task_manager_order(enumerated, |(_, located)| *located)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(ordered, ["iGPU", "dGPU", "virtual-a", "virtual-b"]);
+    }
+
+    #[test]
+    fn perfdata_bounds_handle_amd_whole_celsius_caps_and_reject_sentinel_rpm() {
+        assert_eq!(max_temperature(false, 1000), None);
+        assert_eq!(max_temperature(true, 0), None);
+        assert_eq!(max_temperature(true, 100), Some(100.0));
+        assert_eq!(max_temperature(true, 110), Some(110.0));
+        assert_eq!(max_temperature(true, 1050), Some(105.0));
+        assert_eq!(max_temperature(true, 10), None);
+        assert_eq!(max_temperature(true, 399), None);
+        assert_eq!(max_temperature(true, u16::MAX as u32), None);
+
+        assert_eq!(fan_rpm(0), None);
+        assert_eq!(fan_rpm(2_566), Some(2_566));
+        assert_eq!(fan_rpm(u16::MAX as u32), None);
+        assert_eq!(fan_rpm(u32::MAX), None);
+
+        assert_eq!(adapter_temperature(0), None);
+        assert_eq!(adapter_temperature(550), Some(55.0));
+        assert_eq!(adapter_temperature(u16::MAX as u32), None);
+    }
+
+    #[test]
+    fn the_highest_clock_outlasts_samples_that_do_not_ask_the_driver() {
+        let mut kept = None;
+        // Powered down since startup: never reported, so unknown.
+        assert_eq!(hold(&mut kept, None), None);
+        assert_eq!(hold(&mut kept, Some(1575.0)), Some(1575.0));
+        // Powered down, idle between reads, or a failed query.
+        assert_eq!(hold(&mut kept, None), Some(1575.0));
+        assert_eq!(hold(&mut kept, None), Some(1575.0));
+        // A new report replaces it.
+        assert_eq!(hold(&mut kept, Some(1620.0)), Some(1620.0));
+    }
+
+    #[test]
+    fn enumerating_again_keeps_adapters_still_present_in_the_new_order() {
+        // (LUID, enumeration): kept adapters retain their handles and baselines.
+        let previous = vec![(1, "old"), (2, "old"), (3, "old")];
+        let found = vec![(3, "new"), (4, "new"), (1, "new")];
+        let (adapters, closed) = reconcile(previous, found, |a| a.0);
+        assert_eq!(adapters, [(3, "old"), (4, "new"), (1, "old")]);
+        assert_eq!(closed, [(3, "new"), (1, "new"), (2, "old")]);
+        let (adapters, closed) = reconcile(vec![(1, "old")], Vec::new(), |a| a.0);
+        assert!(adapters.is_empty());
+        assert_eq!(closed, [(1, "old")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn adapters_without_non_local_memory_have_unified_memory() {
+        let groups = |local: u64, non_local: u64| D3DKMT_SEGMENTGROUPSIZEINFO {
+            LocalMemory: local << 20,
+            NonLocalMemory: non_local << 20,
+            ..Default::default()
+        };
+        // Measured: an RTX 4060 Laptop GPU and the Microsoft Basic Render Driver.
+        assert_eq!(
+            memory_layout(Some(&groups(7956, 78419))),
+            GpuMemoryLayout::Discrete
+        );
+        assert_eq!(
+            memory_layout(Some(&groups(78419, 0))),
+            GpuMemoryLayout::Unified
+        );
+        assert_eq!(
+            memory_layout(Some(&groups(0, 0))),
+            GpuMemoryLayout::Discrete
+        );
+        assert_eq!(memory_layout(None), GpuMemoryLayout::Discrete);
     }
 
     #[test]
@@ -719,10 +1291,37 @@ mod tests {
         );
         assert_eq!(counter.sample(Some(-1), now + Duration::from_secs(3)), None);
     }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires live Windows graphics adapters"]
+    fn live_driver_access() {
+        let npus = crate::hardware::npu::NpuTracker::new();
+        let mut tracker = GpuTracker::new(&npus.luids());
+        for round in 0..30 {
+            if round > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let started = Instant::now();
+            let stats = tracker.sample(crate::hardware::BusyGpuSet(&[]));
+            let micros = started.elapsed().as_micros();
+            for (adapter, stats) in tracker.adapters.iter().zip(&stats) {
+                println!(
+                    "{}",
+                    serde_json::json!({"round": round, "sampleMicros": micros,
+                        "name": stats.info.name, "powersDown": adapter.gate.powers_down(),
+                        "access": format!("{:?}", adapter.gate.last), "lowPower": stats.low_power,
+                        "util": stats.util, "temperature": stats.temperature,
+                        "boardPower": stats.board_power, "clockMhz": stats.clock_mhz,
+                        "clockMaxMhz": stats.clock_max_mhz})
+                );
+            }
+        }
+    }
     fn stats() -> GpuStats {
         GpuStats {
             info: Arc::new(GpuInfo {
                 id: "1".into(),
+                history_id: None,
                 name: "test".into(),
                 dedicated_total: 0,
                 shared_total: 0,
@@ -752,6 +1351,7 @@ mod tests {
             kernel_sensor_state: None,
             kernel_sensor_supported: false,
             integrated_sensors: None,
+            low_power: false,
         }
     }
     #[test]

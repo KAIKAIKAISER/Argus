@@ -1,4 +1,6 @@
 use std::{
+    collections::VecDeque,
+    ops::Range,
     slice,
     sync::{Arc, OnceLock},
 };
@@ -7,7 +9,7 @@ use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{HWND, RECT, S_OK},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -19,6 +21,7 @@ use windows::{
     core::{HSTRING, Interface},
 };
 
+use crate::device_fallback::{self, Stage};
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
 use crate::*;
 use gpui::*;
@@ -30,14 +33,47 @@ mod retained_tests;
 #[path = "chart_composition.rs"]
 mod chart_composition;
 
+#[path = "composition_overlay.rs"]
+mod composition_overlay;
+use composition_overlay::CompositionOverlay;
+
 #[path = "scene_cache.rs"]
 mod scene_cache;
+#[path = "scroll_copy.rs"]
+mod scroll_copy;
+#[cfg(debug_assertions)]
+#[path = "shader_cache.rs"]
+mod shader_cache;
+
+#[path = "frame_damage.rs"]
+mod frame_damage;
+use frame_damage::{
+    Damage, Frames, flip_buffer_count, large_window, merge_damage, overlaps, passes,
+    present_regions,
+};
+#[path = "scene_split.rs"]
+mod scene_split;
+use scene_split::{
+    ChartBoundary, batch_last_order, independent_sprite_regions, primitive_count, split_batches,
+    subtract_rect, suffix_damage,
+};
+#[path = "retained_frame.rs"]
+mod retained_frame;
+use retained_frame::{Base, FrameReport, Last};
+#[path = "batch_constants.rs"]
+mod batch_constants;
+use batch_constants::BatchConstants;
+#[path = "composed_present.rs"]
+mod composed_present;
+use composed_present::{FlatBitmap, composed_present_requested};
+#[path = "argus_renderer.rs"]
+mod argus_renderer;
+pub(crate) use argus_renderer::{PresentOutcome, is_device_lost_error};
+
+const TAKEOVER_PASSES: usize = 4;
 
 pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
-
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
-// This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
-const PATH_MULTISAMPLE_COUNT: u32 = 4;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 pub(crate) struct FontInfo {
@@ -58,7 +94,16 @@ pub(crate) struct DirectXRenderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    /// Requested and presented dim clocks survive surface and device replacement.
+    overlay_clock: Option<(OverlayFade, OverlayFade)>,
     font_info: &'static FontInfo,
+    /// Atlas tiles uploaded since the last frame was rendered.
+    fresh: scene_cache::FreshTiles,
+    /// The primitives of the last local repaint and their batches, kept for
+    /// their buffers.
+    local: Scene,
+    local_batches: Vec<PrimitiveBatch>,
+    chart_motion: chart_composition::ChartMotion,
 
     width: u32,
     height: u32,
@@ -69,7 +114,36 @@ pub(crate) struct DirectXRenderer {
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
     disable_direct_composition: bool,
+    /// The adapter request the devices were created for.
+    request: gpui::WindowsGraphicsRequest,
+    /// What showed the window before a requested change of device, still on
+    /// screen until the new device has presented a frame or the window hides
+    /// (`finish_device_change`).
+    retired: Option<Retired>,
+    /// Whether the composed swap chain still awaits DirectComposition binding
+    /// on its first successful present (`finish_device_change`).
+    swapchain_bind_pending: bool,
+    /// Whether the compositor root must be restored to the swap visual after a
+    /// deferred `PresentOutcome::Busy` frame.
+    restore_root_pending: bool,
+    /// Set when composition takeover fails on a healthy device and the window
+    /// needs a recovery pass to switch onto an HWND swap chain.
+    recovery_required: bool,
+    /// The scroll containers of earlier scenes, by id, with the frame sequence last prepainted.
+    scroll_seen: std::collections::HashMap<usize, (ScrollRegion, u64)>,
+    scroll_seq: u64,
+    scroll_blocks_charts: bool,
+    scroll_blocks_until: Option<std::time::Instant>,
 }
+
+/// The objects of a replaced device that still works, released in this
+/// order: the composition target and its tree, the swap chain, the device.
+#[derive(Default)]
+struct Retired(
+    Option<DirectComposition>,
+    Option<DirectXResources>,
+    Option<DirectXRendererDevices>,
+);
 
 /// Direct3D objects
 #[derive(Clone)]
@@ -78,393 +152,67 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    device_context1: Option<ID3D11DeviceContext1>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
 
 struct DirectXResources {
+    /// The static prefix of the scene last drawn with one, while
+    /// `prefix_key` names it.
     prefix: Option<ID3D11Texture2D>,
     prefix_view: Option<ID3D11ShaderResourceView>,
     compose_prefix: bool,
-    restore_regions: Vec<RECT>,
-    prefix_key: Option<(u64, usize, bool)>,
+    /// The window pixel the render target's first pixel stands for.
+    target_origin: [i32; 2],
+    prefix_key: Option<(u64, ChartBoundary, bool)>,
+    /// Changes only when pixels are written to the prefix texture.
+    prefix_generation: u64,
+    /// Where the current chart output bitmap can differ from the cached prefix.
+    /// Unknown until that bitmap and the prefix have been synchronized.
+    backdrop_damage: Option<Damage>,
+    /// The prefix ink of the last frame drawn over a cached prefix.
     prefix_snapshot: Option<scene_cache::Snapshot>,
     prefix_scissor: ID3D11RasterizerState,
     rasterizer: ID3D11RasterizerState,
+    /// Where the last drawn suffix painted, and its ink.
     suffix_damage: Option<Vec<RECT>>,
+    suffix_snapshot: Option<scene_cache::Snapshot>,
+    /// Buffers of replaced snapshots, filled again by later frames.
+    spare: Vec<scene_cache::Snapshot>,
+    /// How the last frame was drawn, for the next one to compare with.
+    last: Option<Last>,
+    /// The last frame repainted its whole prefix for a change that was not
+    /// local: the next such frame does not keep its prefix either.
+    streak: bool,
+    frames: Frames,
     present_dirty: Option<Vec<RECT>>,
+    /// Latched false if the driver rejects `DXGI_PRESENT_DO_NOT_WAIT` with
+    /// `DXGI_ERROR_INVALID_CALL` so subsequent frames skip the redundant retry.
+    do_not_wait_supported: bool,
     // Direct3D rendering objects
     swap_chain: IDXGISwapChain1,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
 
-    paths: Option<PathTargets>,
+    depth_stencil_view: Option<ID3D11DepthStencilView>,
+    /// The last frame, kept while a list scrolls (`scroll_copy`).
+    scroll_copy: Option<scroll_copy::ScrollCopy>,
+    scroll_copy_retry_at: Option<std::time::Instant>,
+    scroll_scratch: scene_cache::ScrollScratch,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
-}
-
-struct ForegroundTexture {
-    size: (u32, u32),
-    origin: windows::Win32::Foundation::POINT,
-    texture: ID3D11Texture2D,
-    target: ID3D11RenderTargetView,
-    view: ID3D11ShaderResourceView,
-}
-
-struct PathTargets {
-    resolved: ID3D11Texture2D,
-    srv: Option<ID3D11ShaderResourceView>,
-    msaa: ID3D11Texture2D,
-    rtv: Option<ID3D11RenderTargetView>,
-}
-
-impl PathTargets {
-    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
-        let (resolved, srv) = create_path_intermediate_texture(device, width, height)?;
-        let (msaa, rtv) = create_path_intermediate_msaa_texture_and_view(device, width, height)?;
-        Ok(Self {
-            resolved,
-            srv,
-            msaa,
-            rtv,
-        })
-    }
-}
-
-fn split_batches(scene: &Scene, boundary: Option<DrawOrder>) -> Vec<PrimitiveBatch> {
-    split_primitive_batches(scene, scene.batches(), boundary)
-}
-
-fn split_primitive_batches(
-    scene: &Scene,
-    source: impl Iterator<Item = PrimitiveBatch>,
-    boundary: Option<DrawOrder>,
-) -> Vec<PrimitiveBatch> {
-    let Some(boundary) = boundary else {
-        return source.collect();
-    };
-    let mut batches = Vec::new();
-    for batch in source {
-        macro_rules! split {
-            ($items:expr, $range:expr, $make:expr) => {{
-                let range = $range;
-                let middle = range.start
-                    + $items[range.clone()].partition_point(|item| item.order < boundary);
-                if middle > range.start {
-                    batches.push(($make)(range.start..middle));
-                }
-                if middle < range.end {
-                    batches.push(($make)(middle..range.end));
-                }
-            }};
-        }
-        match batch {
-            PrimitiveBatch::Shadows(range) => split!(scene.shadows, range, PrimitiveBatch::Shadows),
-            PrimitiveBatch::Quads(range) => split!(scene.quads, range, PrimitiveBatch::Quads),
-            PrimitiveBatch::Paths(range) => split!(scene.paths, range, PrimitiveBatch::Paths),
-            PrimitiveBatch::Underlines(range) => {
-                split!(scene.underlines, range, PrimitiveBatch::Underlines)
-            }
-            PrimitiveBatch::Surfaces(range) => {
-                split!(scene.surfaces, range, PrimitiveBatch::Surfaces)
-            }
-            PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                split!(scene.monochrome_sprites, range, |range| {
-                    PrimitiveBatch::MonochromeSprites { texture_id, range }
-                })
-            }
-            PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                split!(scene.subpixel_sprites, range, |range| {
-                    PrimitiveBatch::SubpixelSprites { texture_id, range }
-                })
-            }
-            PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                split!(scene.polychrome_sprites, range, |range| {
-                    PrimitiveBatch::PolychromeSprites { texture_id, range }
-                })
-            }
-        }
-    }
-    batches
-}
-
-fn suffix_damage(
-    scene: &Scene,
-    batches: &[PrimitiveBatch],
-    width: u32,
-    height: u32,
-) -> Option<Vec<RECT>> {
-    let mut regions = Vec::new();
-    let mut include = |bounds: Bounds<ScaledPixels>, mask: ContentMask<ScaledPixels>| {
-        let clipped = bounds.intersect(&mask.bounds);
-        if !clipped.is_empty() {
-            let rect = RECT {
-                left: (clipped.left().as_f32().floor() as i32 - 1).clamp(0, width as i32),
-                top: (clipped.top().as_f32().floor() as i32 - 1).clamp(0, height as i32),
-                right: (clipped.right().as_f32().ceil() as i32 + 1).clamp(0, width as i32),
-                bottom: (clipped.bottom().as_f32().ceil() as i32 + 1).clamp(0, height as i32),
-            };
-            if rect.right > rect.left && rect.bottom > rect.top {
-                merge_damage(&mut regions, rect);
-            }
-        }
-    };
-    for batch in batches {
-        match batch {
-            // Shadows can extend beyond primitive bounds; use full presentation.
-            PrimitiveBatch::Shadows(_) | PrimitiveBatch::Surfaces(_) => return None,
-            PrimitiveBatch::Quads(range) => {
-                for item in &scene.quads[range.clone()] {
-                    // Animated bars can shrink, including to zero. Restore the
-                    // whole mask so pixels from previous frames are erased.
-                    include(item.content_mask.bounds, item.content_mask);
-                }
-            }
-            PrimitiveBatch::Paths(range) => {
-                for item in &scene.paths[range.clone()] {
-                    include(item.bounds, item.content_mask);
-                }
-            }
-            PrimitiveBatch::Underlines(range) => {
-                for item in &scene.underlines[range.clone()] {
-                    include(item.bounds, item.content_mask);
-                }
-            }
-            PrimitiveBatch::MonochromeSprites { range, .. } => {
-                for item in &scene.monochrome_sprites[range.clone()] {
-                    include(item.bounds, item.content_mask);
-                }
-            }
-            PrimitiveBatch::SubpixelSprites { range, .. } => {
-                for item in &scene.subpixel_sprites[range.clone()] {
-                    include(item.bounds, item.content_mask);
-                }
-            }
-            PrimitiveBatch::PolychromeSprites { range, .. } => {
-                for item in &scene.polychrome_sprites[range.clone()] {
-                    include(item.content_mask.bounds, item.content_mask);
-                }
-            }
-        }
-    }
-    (!regions.is_empty()).then_some(regions)
-}
-
-// Keep distant charts separate, but combine aligned strips to avoid a GPU copy
-// for every core chart. Merge overlaps before restoring and blending the suffix.
-fn merge_damage(regions: &mut Vec<RECT>, mut rect: RECT) {
-    let mut index = 0;
-    while index < regions.len() {
-        let other = regions[index];
-        if (rect.left <= other.right
-            && other.left <= rect.right
-            && rect.top <= other.bottom
-            && other.top <= rect.bottom)
-            || (rect.top == other.top && rect.bottom == other.bottom)
-            || (rect.left == other.left && rect.right == other.right)
-        {
-            regions.swap_remove(index);
-            rect.left = rect.left.min(other.left);
-            rect.top = rect.top.min(other.top);
-            rect.right = rect.right.max(other.right);
-            rect.bottom = rect.bottom.max(other.bottom);
-            index = 0;
-        } else {
-            index += 1;
-        }
-    }
-    regions.push(rect);
-}
-
-fn batch_last_order(scene: &Scene, batch: &PrimitiveBatch) -> DrawOrder {
-    match batch {
-        PrimitiveBatch::Shadows(range) => scene.shadows[range.end - 1].order,
-        PrimitiveBatch::Quads(range) => scene.quads[range.end - 1].order,
-        PrimitiveBatch::Paths(range) => scene.paths[range.end - 1].order,
-        PrimitiveBatch::Underlines(range) => scene.underlines[range.end - 1].order,
-        PrimitiveBatch::MonochromeSprites { range, .. } => {
-            scene.monochrome_sprites[range.end - 1].order
-        }
-        PrimitiveBatch::SubpixelSprites { range, .. } => {
-            scene.subpixel_sprites[range.end - 1].order
-        }
-        PrimitiveBatch::PolychromeSprites { range, .. } => {
-            scene.polychrome_sprites[range.end - 1].order
-        }
-        PrimitiveBatch::Surfaces(range) => scene.surfaces[range.end - 1].order,
-    }
-}
-
-// A single sprite can restore its own background while painting. Only disjoint
-// masks are eligible: overlapping layers must retain the ordinary blend order.
-struct PrefixComposition {
-    dirty: Vec<RECT>,
-    restore: Vec<RECT>,
-}
-
-fn composition_rejected(reason: &'static str) -> Option<PrefixComposition> {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if *ENABLED.get_or_init(|| std::env::var_os("ARGUS_GPUI_DIAGNOSTICS").is_some()) {
-        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if count < 3 || count.is_multiple_of(400) {
-            println!("{{\"event\":\"gpu-composition-reject\",\"reason\":\"{reason}\"}}");
-        }
-    }
-    None
-}
-
-fn subtract_rect(rect: RECT, cover: RECT) -> impl Iterator<Item = RECT> {
-    let left = rect.left.max(cover.left);
-    let top = rect.top.max(cover.top);
-    let right = rect.right.min(cover.right);
-    let bottom = rect.bottom.min(cover.bottom);
-    let pieces = if left >= right || top >= bottom {
-        [rect, RECT::default(), RECT::default(), RECT::default()]
-    } else {
-        [
-            RECT {
-                bottom: top,
-                ..rect
-            },
-            RECT {
-                top: bottom,
-                ..rect
-            },
-            RECT {
-                top,
-                bottom,
-                right: left,
-                ..rect
-            },
-            RECT {
-                top,
-                bottom,
-                left: right,
-                ..rect
-            },
-        ]
-    };
-    pieces
-        .into_iter()
-        .filter(|piece| piece.left < piece.right && piece.top < piece.bottom)
-}
-
-fn independent_sprite_regions(
-    scene: &Scene,
-    batches: &[PrimitiveBatch],
-    width: u32,
-    height: u32,
-) -> Option<PrefixComposition> {
-    let mut regions: Vec<RECT> = Vec::new();
-    let mut quads = Vec::new();
-    let mut images = Vec::new();
-    for batch in batches {
-        if let PrimitiveBatch::Quads(range) = batch {
-            quads.push(PrimitiveBatch::Quads(range.clone()));
-            continue;
-        }
-        let PrimitiveBatch::PolychromeSprites { range, .. } = batch else {
-            return composition_rejected("unsupported-batch");
-        };
-        for sprite in &scene.polychrome_sprites[range.clone()] {
-            if !sprite.bounds.size.width.as_f32().is_finite()
-                || !sprite.bounds.size.height.as_f32().is_finite()
-                || sprite.bounds.size.width.as_f32() <= 0.
-                || sprite.bounds.size.height.as_f32() <= 0.
-            {
-                return composition_rejected("invalid-bounds");
-            }
-            let mask = sprite.content_mask.bounds;
-            let rect = RECT {
-                left: (mask.left().as_f32().floor() as i32).clamp(0, width as i32),
-                top: (mask.top().as_f32().floor() as i32).clamp(0, height as i32),
-                right: (mask.right().as_f32().ceil() as i32).clamp(0, width as i32),
-                bottom: (mask.bottom().as_f32().ceil() as i32).clamp(0, height as i32),
-            };
-            if rect.left >= rect.right || rect.top >= rect.bottom {
-                continue;
-            }
-            // The composed vertex shader covers the complete mask; fragments
-            // outside the image return the cached background. A rounded mask
-            // may extend a pixel beyond an image at fractional display scales.
-            if regions.iter().any(|other| {
-                rect.left < other.right
-                    && other.left < rect.right
-                    && rect.top < other.bottom
-                    && other.top < rect.bottom
-            }) {
-                return composition_rejected("overlapping-images");
-            }
-            regions.push(rect);
-            images.push((rect, sprite.order));
-        }
-    }
-    if regions.is_empty() {
-        return composition_rejected("empty-regions");
-    }
-    let mut restore = Vec::new();
-    for batch in quads {
-        let PrimitiveBatch::Quads(range) = batch else {
-            unreachable!()
-        };
-        for index in range {
-            let Some(damage) = suffix_damage(
-                scene,
-                &[PrimitiveBatch::Quads(index..index + 1)],
-                width,
-                height,
-            ) else {
-                continue;
-            };
-            // Earlier images restore their own masks before this bar is drawn.
-            // Copy only the bar's remaining background, including when its
-            // restoration padding crosses the edge of a chart.
-            let mut uncovered = damage;
-            for (image, order) in &images {
-                if *order < scene.quads[index].order
-                    && uncovered.iter().any(|rect| {
-                        rect.left < image.right
-                            && image.left < rect.right
-                            && rect.top < image.bottom
-                            && image.top < rect.bottom
-                    })
-                {
-                    uncovered = uncovered
-                        .into_iter()
-                        .flat_map(|rect| subtract_rect(rect, *image))
-                        .collect();
-                }
-            }
-            for rect in uncovered {
-                merge_damage(&mut restore, rect);
-            }
-        }
-    }
-    if restore.iter().any(|quad| {
-        regions.iter().any(|image| {
-            quad.left < image.right
-                && image.left < quad.right
-                && quad.top < image.bottom
-                && image.top < quad.bottom
-        })
-    }) {
-        return composition_rejected("quad-restore-overlaps-image");
-    }
-    regions.extend_from_slice(&restore);
-    Some(PrefixComposition {
-        dirty: regions,
-        restore,
-    })
 }
 
 struct DirectXRenderPipelines {
     uploaded_revision: Option<u64>,
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
-    path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
-    path_sprite_pipeline: PipelineState<PathSprite>,
+    opaque_quad_pipeline: OpaqueQuadPipeline,
+    path_tile_pipeline: PipelineState<PathTile>,
+    path_curves: StructuredBuffer<PathCurve>,
+    path_paints: StructuredBuffer<PathPaint>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
@@ -476,12 +224,12 @@ struct FrameWork {
     copies: u64,
     copy_pixels: u64,
     clears: u64,
-    resolves: u64,
-    resolve_pixels: u64,
 }
 
 struct DirectXGlobalElements {
     replacement_blend: ID3D11BlendState,
+    /// Straight-alpha source-over for R8 coverage images (`over_coverage` in argus_sprites.hlsl).
+    coverage_blend: ID3D11BlendState,
     last_params: Option<GlobalParams>,
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params: BatchConstants,
@@ -507,6 +255,11 @@ struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     swap_visual: Option<IDCompositionVisual>,
+    /// With `ARGUS_GPUI_COMPOSED_PRESENT`: the bitmap `swap_visual` shows in
+    /// place of the flip chain.
+    flat: Option<FlatBitmap>,
+    overlay: Option<CompositionOverlay>,
+    overlay_unavailable: bool,
     charts: chart_composition::ChartComposition,
 }
 
@@ -520,6 +273,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            ..
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -527,12 +281,14 @@ impl DirectXRendererDevices {
             Some(device.cast().context("Creating DXGI device")?)
         };
         let annotation = device_context.cast().ok();
+        let device_context1 = device_context.cast().ok();
 
         Ok(Self {
             adapter: adapter.clone(),
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            device_context1,
             dxgi_device,
             annotation,
         })
@@ -548,23 +304,74 @@ impl DirectXRenderer {
         if disable_direct_composition {
             log::info!("Direct Composition is disabled.");
         }
+        device_fallback::injected_failure(directx_devices)?;
 
-        let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
-            .context("Creating DirectX devices")?;
+        let mut disable_direct_composition = disable_direct_composition;
+        let mut devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
+            .map_err(device_fallback::at(Stage::Devices))?;
 
-        let hwnd_swap_chain = disable_direct_composition || windows_opaque_window_requested();
-        let resources = DirectXResources::new(&devices, 1, 1, hwnd, hwnd_swap_chain)
-            .context("Creating DirectX resources")?;
+        let mut hwnd_swap_chain = disable_direct_composition || windows_opaque_window_requested();
+        let mut resources = match DirectXResources::new(&devices, 1, 1, hwnd, hwnd_swap_chain) {
+            Ok(resources) => resources,
+            Err(error)
+                if !hwnd_swap_chain
+                    && device_fallback::is_swap_chain_stage(&error)
+                    && !is_device_lost_error(&error)
+                    && unsafe { devices.device.GetDeviceRemovedReason() }.is_ok() =>
+            {
+                device_fallback::log_renderer_failure(
+                    "swap chain composition fallback",
+                    &error,
+                    directx_devices,
+                );
+                log::warn!(
+                    target: "argus::graphics",
+                    "Falling back to HWND swap chain without DirectComposition"
+                );
+                disable_direct_composition = true;
+                hwnd_swap_chain = true;
+                devices = DirectXRendererDevices::new(directx_devices, true)
+                    .map_err(device_fallback::at(Stage::Devices))?;
+                DirectXResources::new(&devices, 1, 1, hwnd, true)
+                    .context("Creating DirectX resources")?
+            }
+            Err(error) => return Err(error).context("Creating DirectX resources"),
+        };
         let globals = DirectXGlobalElements::new(&devices.device)
-            .context("Creating DirectX global elements")?;
+            .map_err(device_fallback::at(Stage::Globals))?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectX render pipelines")?;
+            .map_err(device_fallback::at(Stage::Pipelines))?;
 
-        let direct_composition = DirectComposition::for_window(
+        let direct_composition = match DirectComposition::for_window(
             &devices,
             hwnd,
             (!hwnd_swap_chain).then_some(&resources.swap_chain),
-        )?;
+        ) {
+            Ok(composition) => composition,
+            Err(error)
+                if !hwnd_swap_chain
+                    && !is_device_lost_error(&error)
+                    && unsafe { devices.device.GetDeviceRemovedReason() }.is_ok() =>
+            {
+                let wrapped = device_fallback::at(Stage::Composition)(error);
+                device_fallback::log_renderer_failure(
+                    "direct composition fallback",
+                    &wrapped,
+                    directx_devices,
+                );
+                log::warn!(
+                    target: "argus::graphics",
+                    "Falling back to HWND swap chain without DirectComposition"
+                );
+                disable_direct_composition = true;
+                devices = DirectXRendererDevices::new(directx_devices, true)
+                    .map_err(device_fallback::at(Stage::Devices))?;
+                resources = DirectXResources::new(&devices, 1, 1, hwnd, true)
+                    .context("Creating DirectX resources")?;
+                None
+            }
+            Err(error) => return Err(device_fallback::at(Stage::Composition)(error)),
+        };
 
         let atlas = Arc::new(DirectXAtlas::new(
             &devices.device,
@@ -588,11 +395,25 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            overlay_clock: None,
             font_info: Self::get_font_info(),
+            fresh: Default::default(),
+            local: Scene::default(),
+            local_batches: Vec::new(),
+            chart_motion: Default::default(),
             width: 1,
             height: 1,
             skip_draws: false,
             disable_direct_composition,
+            request: directx_devices.request,
+            retired: None,
+            swapchain_bind_pending: false,
+            restore_root_pending: false,
+            recovery_required: false,
+            scroll_seen: Default::default(),
+            scroll_seq: 0,
+            scroll_blocks_charts: false,
+            scroll_blocks_until: None,
         })
     }
 
@@ -600,1011 +421,46 @@ impl DirectXRenderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&mut self, clear_color: &[f32; 4], reuse_prefix: bool) -> Result<()> {
-        let resources = self.resources.as_ref().expect("resources missing");
-        let device_context = &self
-            .devices
-            .as_ref()
-            .expect("devices missing")
-            .device_context;
-        static LINEAR_AREA: OnceLock<bool> = OnceLock::new();
-        let linear_area_filter = u32::from(
-            *LINEAR_AREA
-                .get_or_init(|| std::env::var_os("ARGUS_GPUI_DISABLE_LINEAR_AREA").is_none()),
-        );
-        let params = GlobalParams {
-            gamma_ratios: self.font_info.gamma_ratios,
-            viewport_size: [resources.viewport.Width, resources.viewport.Height],
-            grayscale_enhanced_contrast: self.font_info.grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
-            is_bgr: self.font_info.is_bgr as u32,
-            compose_prefix: resources.compose_prefix as u32,
-            linear_area_filter,
-            _pad: 0,
-        };
-        if self.globals.last_params != Some(params) {
-            update_buffer(
-                device_context,
-                self.globals.global_params_buffer.as_ref().unwrap(),
-                &[params],
-            )?;
-            self.globals.last_params = Some(params);
-        }
-        unsafe {
-            if reuse_prefix {
-                let target = resources
-                    .render_target
-                    .as_ref()
-                    .context("render target missing")?;
-                let prefix = resources.prefix.as_ref().context("scene prefix missing")?;
-                let regions = if resources.compose_prefix {
-                    Some(resources.restore_regions.as_slice())
-                } else {
-                    resources.present_dirty.as_deref()
-                };
-                if let Some(rects) = regions {
-                    for rect in rects {
-                        let region = D3D11_BOX {
-                            left: rect.left as u32,
-                            top: rect.top as u32,
-                            front: 0,
-                            right: rect.right as u32,
-                            bottom: rect.bottom as u32,
-                            back: 1,
-                        };
-                        device_context.CopySubresourceRegion(
-                            target,
-                            0,
-                            region.left,
-                            region.top,
-                            0,
-                            prefix,
-                            0,
-                            Some(&region),
-                        );
-                        self.work.copies += 1;
-                        self.work.copy_pixels += u64::from(region.right - region.left)
-                            * u64::from(region.bottom - region.top);
-                    }
-                } else {
-                    device_context.CopyResource(target, prefix);
-                    self.work.copies += 1;
-                    self.work.copy_pixels += u64::from(self.width) * u64::from(self.height);
-                }
-            } else if !reuse_prefix {
-                self.work.clears += 1;
-                device_context.ClearRenderTargetView(
-                    resources
-                        .render_target_view
-                        .as_ref()
-                        .context("missing render target view")?,
-                    clear_color,
-                );
-            }
-            device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
-            device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
-            device_context
-                .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
-            device_context
-                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params.legacy)));
-            device_context
-                .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
-            let prefix = if resources.compose_prefix {
-                resources.prefix_view.clone()
-            } else {
-                None
-            };
-            device_context.PSSetShaderResources(2, Some(slice::from_ref(&prefix)));
-        }
-        Ok(())
+    pub(crate) fn flush_spare_atlas_pages(&self) {
+        self.atlas.finish_page_updates(false);
     }
 
-    #[inline]
-    fn present(&mut self) -> Result<()> {
-        crate::frame_trace::record(3, 0);
-        let resources = self.resources.as_ref().expect("resources missing");
-        let parameters = resources
-            .present_dirty
-            .as_ref()
-            .map(|rects| DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: rects.len() as u32,
-                pDirtyRects: rects.as_ptr() as *mut RECT,
-                ..Default::default()
-            })
-            .unwrap_or_default();
-        let result = unsafe {
-            resources
-                .swap_chain
-                .Present1(1, DXGI_PRESENT(0), &parameters)
-        };
-        crate::frame_trace::record(4, u64::from(result.is_ok()));
-        result.ok().context("Presenting swap chain failed")
+    fn discard_depth_buffer(&self) -> Option<()> {
+        let context1 = self.devices.as_ref()?.device_context1.as_ref()?;
+        let depth_stencil_view = self.resources.as_ref()?.depth_stencil_view.as_ref()?;
+        unsafe { context1.DiscardView(depth_stencil_view) };
+        Some(())
     }
 
-    pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        try_to_recover_from_device_lost(|| {
-            self.handle_device_lost_impl(directx_devices)
-                .context("DirectXRenderer handling device lost")
-        })
-    }
-
-    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.disable_direct_composition;
-
-        unsafe {
-            #[cfg(debug_assertions)]
-            if let Some(devices) = &self.devices {
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
-
-            self.resources.take();
-            if let Some(devices) = &self.devices {
-                devices.device_context.OMSetRenderTargets(None, None);
-                devices.device_context.ClearState();
-                devices.device_context.Flush();
-                #[cfg(debug_assertions)]
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
-
-            self.direct_composition.take();
-            self.devices.take();
-        }
-
-        let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
-            .context("Recreating DirectX devices")?;
-        let hwnd_swap_chain = disable_direct_composition || windows_opaque_window_requested();
-        let resources = DirectXResources::new(
-            &devices,
-            self.width,
-            self.height,
-            self.hwnd,
-            hwnd_swap_chain,
-        )
-        .context("Creating DirectX resources")?;
-        let globals = DirectXGlobalElements::new(&devices.device)
-            .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectXRenderPipelines")?;
-
-        let direct_composition = DirectComposition::for_window(
-            &devices,
-            self.hwnd,
-            (!hwnd_swap_chain).then_some(&resources.swap_chain),
-        )?;
-
-        self.atlas.handle_device_lost(
-            &devices.device,
-            &devices.device_context,
-            direct_composition
-                .as_ref()
-                .is_some_and(|c| c.charts.enabled()),
-        );
-        self.gpu_timing = crate::gpu_timing::GpuTimings::from_environment(
-            &devices.device,
-            &devices.device_context,
-            "render",
-        );
-        self.last_atlas_stats = (0, 0);
-
-        unsafe {
-            devices
-                .device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
-        }
-        self.devices = Some(devices);
-        self.resources = Some(resources);
-        self.globals = globals;
-        self.pipelines = pipelines;
-        self.direct_composition = direct_composition;
-        self.skip_draws = true;
-        Ok(())
-    }
-
-    pub(crate) fn draw(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<()> {
-        crate::frame_trace::record(6, u64::from(scene.animated_order.is_some()));
-        self.atlas.finish_page_updates(true);
-        if self.skip_draws {
-            // skip drawing this frame, we just recovered from a device lost event
-            // and so likely do not have the textures anymore that are required for drawing
-            return Ok(());
-        }
-        if scene.paths.is_empty() {
-            self.release_path_targets();
-        }
-        let force = scene.force_full_redraw.replace(false);
-        if force {
-            if let Some(r) = &mut self.resources {
-                r.prefix_key = None;
-                r.prefix_snapshot = None;
-            }
-            if let Some(comp) = &mut self.direct_composition {
-                comp.charts.invalidate_frame_cache();
-            }
-        }
-        let updated = if force {
-            Ok(false)
-        } else {
-            self.update_chart_tree(scene, background_appearance)
-        };
-        match updated {
-            Ok(true) => return Ok(()),
-            Err(error) => {
-                log::warn!("Updating chart visuals: {error:#}");
-                self.direct_composition.as_mut().unwrap().charts.disable();
-            }
-            Ok(false) => {}
-        }
-        let was_composited = self
-            .direct_composition
-            .as_ref()
-            .is_some_and(|c| c.charts.active());
-        let tree_was_moving = self
-            .direct_composition
-            .as_ref()
-            .is_some_and(|c| c.charts.moving_tree());
-        let backdrop_patch = (!force)
-            .then(|| self.plan_chart_backdrop(scene, background_appearance))
-            .flatten();
-        self.render(
-            scene,
-            background_appearance,
-            !tree_was_moving || backdrop_patch.is_some(),
-        )?;
-        let mut restore_root = was_composited;
-        if let Some(patch) = backdrop_patch {
-            match self.patch_chart_backdrop(scene, background_appearance, patch) {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                Err(error) => {
-                    log::warn!("Updating chart backdrop: {error:#}");
-                    restore_root = true;
-                    self.direct_composition.as_mut().unwrap().charts.disable();
-                }
-            }
-        }
-        match self.install_chart_tree(scene, background_appearance) {
-            Ok(true) => return Ok(()),
-            Err(error) => {
-                log::warn!("Creating chart visuals: {error:#}");
-                restore_root = true;
-                self.direct_composition.as_mut().unwrap().charts.disable();
-            }
-            Ok(false) => {}
-        }
-        match self.present_chart_frame(scene) {
-            Ok(true) => return Ok(()),
-            Err(error) => {
-                log::warn!("Presenting completed chart frame: {error:#}");
-                restore_root = true;
-                self.direct_composition.as_mut().unwrap().charts.disable();
-            }
-            Ok(false) => {}
-        }
-        if restore_root {
-            // The flip chain may last have presented a different scene.
-            if let Some(resources) = &mut self.resources {
-                resources.present_dirty = None;
-            }
-        }
-        let started = self.gpu_timing.as_ref().map(|_| std::time::Instant::now());
-        let result = self.present();
-        if let (Some(timing), Some(started)) = (&mut self.gpu_timing, started) {
-            timing.present(started.elapsed().as_secs_f64() * 1_000_000.);
-        }
-        result?;
-        if restore_root {
-            let comp = self.direct_composition.as_mut().unwrap();
-            unsafe {
-                comp.comp_target.SetRoot(comp.swap_visual.as_ref())?;
-                comp.comp_device.Commit()?;
-            }
-            comp.charts.deactivate();
-        }
-        Ok(())
-    }
-
-    /// Clear the render target for `background_appearance` and encode every
-    /// primitive batch of `scene` into it, without presenting. Shared by
-    /// [`draw`](Self::draw) (which then presents) and
-    /// [`render_to_image`](Self::render_to_image) (which reads the target back
-    /// instead), so the two cannot drift.
-    fn render(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-        partial: bool,
-    ) -> Result<()> {
-        // Copy the immutable prefix as exact pixels. Every batch at or after
-        // the first mutable draw order still renders with its original blend.
-        // A complete interaction paint has not run a bounds-only update yet.
-        // Its filtered chart images already identify the same suffix, so keep
-        // the static cache available while views animate or the pointer moves.
-        let animated_order = scene
-            .animated_order
-            .or_else(|| {
-                scene
-                    .polychrome_sprites
-                    .iter()
-                    .filter(|sprite| sprite.pad == PolychromeSprite::IN_SCENE_AREA_FILTER)
-                    .map(|sprite| sprite.order)
-                    .min()
-            })
-            .filter(|_| {
-                static ENABLED: OnceLock<bool> = OnceLock::new();
-                scene.surfaces.is_empty()
-                    && *ENABLED.get_or_init(|| {
-                        std::env::var_os("ARGUS_GPUI_DISABLE_SCENE_CACHE").is_none()
-                    })
-            });
-        let batches = split_batches(scene, animated_order);
-        let prefix_end = animated_order
-            .and_then(|order| {
-                batches
-                    .iter()
-                    .position(|batch| batch_last_order(scene, batch) >= order)
-            })
-            .filter(|end| *end > 0 && scene.paint_revision != 0);
-        let prefix_key = prefix_end.map(|_| {
-            (
-                scene.paint_revision,
-                animated_order.expect("animated order") as usize,
-                matches!(background_appearance, WindowBackgroundAppearance::Opaque),
-            )
-        });
-        let same_prefix = prefix_key.is_some()
-            && self
-                .resources
-                .as_ref()
-                .is_some_and(|r| r.prefix_key == prefix_key);
-        let snapshot = if !same_prefix {
-            prefix_end.and_then(|end| scene_cache::Snapshot::new(scene, &batches[..end]))
-        } else {
-            None
-        };
-        let repair = snapshot.as_ref().and_then(|snapshot| {
-            static ENABLED: OnceLock<bool> = OnceLock::new();
-            if !*ENABLED
-                .get_or_init(|| std::env::var_os("ARGUS_GPUI_DISABLE_PREFIX_REPAIR").is_none())
-            {
-                return None;
-            }
-            let r = self.resources.as_ref()?;
-            let old_key = r.prefix_key?;
-            if old_key.2 != prefix_key?.2 || r.prefix.is_none() {
-                return None;
-            }
-            snapshot.repair(r.prefix_snapshot.as_ref()?, self.width, self.height)
-        });
-        let repair_rect = match repair {
-            Some(scene_cache::Repair::Region(rect)) => Some(rect),
-            _ => None,
-        };
-        let reuse_prefix = same_prefix || matches!(repair, Some(scene_cache::Repair::Unchanged));
-        let reuse_background = same_prefix || repair.is_some();
-        let suffix_damage = prefix_end
-            .and_then(|end| suffix_damage(scene, &batches[end..], self.width, self.height));
-        static COMPOSE: OnceLock<bool> = OnceLock::new();
-        let composed = if reuse_background
-            && partial
-            && *COMPOSE
-                .get_or_init(|| std::env::var_os("ARGUS_GPUI_DISABLE_PREFIX_COMPOSITION").is_none())
-            && batches[prefix_end.expect("prefix end")..]
-                .iter()
-                .all(|batch| match batch {
-                    PrimitiveBatch::PolychromeSprites { texture_id, .. } => {
-                        self.atlas.get_texture_view(*texture_id).is_some()
-                    }
-                    PrimitiveBatch::Quads(_) => true,
-                    _ => false,
-                }) {
-            independent_sprite_regions(
-                scene,
-                &batches[prefix_end.expect("prefix end")..],
-                self.width,
-                self.height,
-            )
-        } else {
-            None
-        };
-        self.resources
-            .as_mut()
-            .context("resources missing")?
-            .compose_prefix = composed.is_some();
-        self.resources
-            .as_mut()
-            .context("resources missing")?
-            .restore_regions = composed
-            .as_ref()
-            .map(|plan| plan.restore.clone())
-            .unwrap_or_default();
-        self.resources
-            .as_mut()
-            .context("resources missing")?
-            .present_dirty = if reuse_background && partial {
-            composed
-                .map(|plan| plan.dirty)
-                .or_else(|| suffix_damage.clone())
-        } else {
-            None
-        };
-        if repair.is_some() {
-            let r = self.resources.as_mut().context("resources missing")?;
-            if partial
-                && let (Some(dirty), Some(previous)) = (&mut r.present_dirty, &r.suffix_damage)
-            {
-                for rect in previous.iter().copied().chain(repair_rect) {
-                    merge_damage(dirty, rect);
-                    merge_damage(&mut r.restore_regions, rect);
-                }
-            } else {
-                r.present_dirty = None;
-                r.compose_prefix = false;
-            }
-        }
-        static DIAGNOSTICS: OnceLock<bool> = OnceLock::new();
-        if *DIAGNOSTICS.get_or_init(|| std::env::var_os("ARGUS_GPUI_DIAGNOSTICS").is_some()) {
-            static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            static COMPOSED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            let frame = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let composed = self.resources.as_ref().is_some_and(|r| r.compose_prefix);
-            let changed = COMPOSED.swap(composed, std::sync::atomic::Ordering::Relaxed) != composed;
-            if frame < 3 || frame.is_multiple_of(400) || changed {
-                let area = self
-                    .resources
-                    .as_ref()
-                    .and_then(|r| r.present_dirty.as_ref())
-                    .map(|rects| {
-                        rects
-                            .iter()
-                            .map(|r| (r.right - r.left) * (r.bottom - r.top))
-                            .sum::<i32>()
-                    })
-                    .unwrap_or(0);
-                println!(
-                    "{{\"event\":\"gpu-scene-cache\",\"frame\":{frame},\"revision\":{},\"animated\":{},\"reused\":{reuse_prefix},\"composed\":{composed},\"prefixBatches\":{},\"batches\":{},\"dirtyArea\":{area}}}",
-                    scene.paint_revision,
-                    scene.animated_order.is_some(),
-                    prefix_end.unwrap_or(0),
-                    batches.len()
-                );
-            }
-        }
-        self.work = FrameWork::default();
-        let stats_before = self
-            .gpu_timing
-            .as_ref()
-            .map(|_| self.pipelines.stats())
-            .unwrap_or((0, 0));
-        let atlas_stats = self
-            .gpu_timing
-            .as_ref()
-            .map(|_| self.atlas.upload_stats())
-            .unwrap_or((0, 0));
-        let atlas_delta = (
-            atlas_stats.0.saturating_sub(self.last_atlas_stats.0),
-            atlas_stats.1.saturating_sub(self.last_atlas_stats.1),
-        );
-        self.last_atlas_stats = atlas_stats;
-        if let Some(timing) = &mut self.gpu_timing {
-            timing.begin();
-        }
-        let render_started = self.gpu_timing.as_ref().map(|_| std::time::Instant::now());
-        let result: Result<()> = (|| {
-            self.pre_draw(
-                &match background_appearance {
-                    WindowBackgroundAppearance::Opaque => [1.0f32; 4],
-                    _ => [0.0f32; 4],
-                },
-                reuse_background,
-            )?;
-            let prefix_params = self.globals.last_params;
-            if let Some(rect) = repair_rect {
-                let r = self.resources.as_ref().context("resources missing")?;
-                let ctx = &self
-                    .devices
-                    .as_ref()
-                    .context("devices missing")?
-                    .device_context;
-                unsafe {
-                    ctx.cast::<ID3D11DeviceContext1>()?.ClearView(
-                        r.render_target_view.as_ref().context("repair target")?,
-                        &match background_appearance {
-                            WindowBackgroundAppearance::Opaque => [1.; 4],
-                            _ => [0.; 4],
-                        },
-                        Some(&[rect]),
-                    );
-                    ctx.RSSetState(&r.prefix_scissor);
-                    ctx.RSSetScissorRects(Some(&[rect]));
-                }
-                self.work.clears += 1;
-                if let Some(mut params) = prefix_params {
-                    params.compose_prefix = 0;
-                    update_buffer(
-                        ctx,
-                        self.globals
-                            .global_params_buffer
-                            .as_ref()
-                            .context("repair globals")?,
-                        &[params],
-                    )?;
-                }
-            }
-            if let Some(timing) = &mut self.gpu_timing {
-                timing.mark(1);
-            }
-            self.upload_scene_buffers(scene)?;
-            let devices = self.devices.as_ref().context("devices missing")?;
-            self.globals.batch_params.prepare(
-                &devices.device,
-                &devices.device_context,
-                &batches,
-            )?;
-            if let Some(timing) = &mut self.gpu_timing {
-                timing.mark(2);
-                if reuse_prefix || prefix_end.is_none() {
-                    timing.mark(3);
-                }
-            }
-
-            let annotation = self
-                .devices
-                .as_ref()
-                .and_then(|devices| devices.annotation.clone())
-                .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
-            for (index, batch) in batches.into_iter().enumerate() {
-                if reuse_prefix && Some(index) < prefix_end {
-                    continue;
-                }
-                if !reuse_prefix && Some(index) == prefix_end {
-                    self.save_scene_prefix(prefix_key.expect("prefix key"), repair_rect)?;
-                    if repair_rect.is_some() {
-                        let ctx = &self
-                            .devices
-                            .as_ref()
-                            .context("devices missing")?
-                            .device_context;
-                        unsafe {
-                            ctx.RSSetState(
-                                &self
-                                    .resources
-                                    .as_ref()
-                                    .context("resources missing")?
-                                    .rasterizer,
-                            );
-                        }
-                        if let Some(params) = prefix_params {
-                            update_buffer(
-                                ctx,
-                                self.globals
-                                    .global_params_buffer
-                                    .as_ref()
-                                    .context("repair globals")?,
-                                &[params],
-                            )?;
-                        }
-                    }
-                    if let Some(timing) = &mut self.gpu_timing {
-                        timing.mark(3);
-                    }
-                }
-                self.globals.batch_params.active = index;
-                let _annotation = annotation
-                    .as_ref()
-                    .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
-                match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
-                PrimitiveBatch::Paths(range) => {
-                    let paths = &scene.paths[range];
-                    self.draw_paths_to_intermediate(paths)?;
-                    self.draw_paths_from_intermediate(paths)
-                }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-            }
-            .with_context(|| {
-                format!(
-                    "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                    scene.surfaces.len(),
-                )
-            })?;
-            }
-            Ok(())
-        })();
-        if repair_rect.is_some() {
-            let ctx = &self
-                .devices
-                .as_ref()
-                .context("devices missing")?
-                .device_context;
-            unsafe {
-                ctx.RSSetState(
-                    &self
-                        .resources
-                        .as_ref()
-                        .context("resources missing")?
-                        .rasterizer,
-                );
-            }
-        }
-        if result.is_ok() {
-            let r = self.resources.as_mut().context("resources missing")?;
-            r.suffix_damage = suffix_damage;
-            if !same_prefix {
-                r.prefix_snapshot = snapshot;
-                if repair.is_some() {
-                    r.prefix_key = prefix_key;
-                }
-            }
-        } else if let Some(r) = self.resources.as_mut() {
-            r.prefix_snapshot = None;
-            r.prefix_key = None;
-        }
-        if let Some(timing) = &mut self.gpu_timing {
-            let stats_after = self.pipelines.stats();
-            let work = self.work;
-            let composed = self.resources.as_ref().is_some_and(|r| r.compose_prefix);
-            let dirty_pixels = self
-                .resources
-                .as_ref()
-                .and_then(|r| r.present_dirty.as_ref())
-                .map(|rects| {
-                    rects
-                        .iter()
-                        .map(|r| (r.right - r.left) as u64 * (r.bottom - r.top) as u64)
-                        .sum::<u64>()
-                })
-                .unwrap_or(u64::from(self.width) * u64::from(self.height));
-            let cpu_us =
-                render_started.map_or(0., |started| started.elapsed().as_secs_f64() * 1_000_000.);
-            let repair_pixels =
-                repair_rect.map_or(0, |r| (r.right - r.left) as u64 * (r.bottom - r.top) as u64);
-            timing.finish(|| format!("\"ok\":{},\"reused\":{reuse_prefix},\"repairedPixels\":{repair_pixels},\"composed\":{composed},\"width\":{},\"height\":{},\"drawCalls\":{},\"instanceUploadBytes\":{},\"textureUploads\":{},\"textureUploadBytes\":{},\"copyCalls\":{},\"copyPixels\":{},\"clearCalls\":{},\"resolveCalls\":{},\"resolvePixels\":{},\"dirtyPixels\":{dirty_pixels},\"renderCpuUs\":{cpu_us}", result.is_ok(), self.width, self.height, stats_after.0.wrapping_sub(stats_before.0), stats_after.1.wrapping_sub(stats_before.1), atlas_delta.0, atlas_delta.1, work.copies, work.copy_pixels, work.clears, work.resolves, work.resolve_pixels));
-        }
-        result
-    }
-
-    fn paint_foreground(
-        &mut self,
-        scene: &Scene,
-        batches: &[PrimitiveBatch],
-        bounds: RECT,
-        previous: Option<ForegroundTexture>,
-        backdrop: Option<&ID3D11Texture2D>,
-    ) -> Result<ForegroundTexture> {
-        let devices = self.devices.clone().context("foreground device")?;
-        let size = (
-            (bounds.right - bounds.left).max(1) as u32,
-            (bounds.bottom - bounds.top).max(1) as u32,
-        );
-        let size = (size.0.next_multiple_of(16), size.1.next_multiple_of(16));
-        let mut foreground = match previous.filter(|f| f.size == size) {
-            Some(foreground) => foreground,
-            None => unsafe {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: size.0,
-                    Height: size.1,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: RENDER_TARGET_FORMAT,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-                    ..Default::default()
-                };
-                let (mut texture, mut target, mut view) = (None, None, None);
-                devices
-                    .device
-                    .CreateTexture2D(&desc, None, Some(&mut texture))?;
-                let texture = texture.context("foreground texture")?;
-                devices
-                    .device
-                    .CreateRenderTargetView(&texture, None, Some(&mut target))?;
-                devices
-                    .device
-                    .CreateShaderResourceView(&texture, None, Some(&mut view))?;
-                ForegroundTexture {
-                    size,
-                    origin: Default::default(),
-                    texture,
-                    target: target.context("foreground target")?,
-                    view: view.context("foreground view")?,
-                }
-            },
-        };
-        foreground.origin = windows::Win32::Foundation::POINT {
-            x: bounds.left,
-            y: bounds.top,
-        };
-        let offset = gpui::point(
-            ScaledPixels(-(bounds.left as f32)),
-            ScaledPixels(-(bounds.top as f32)),
-        );
-        let mut local = Scene::default();
-        macro_rules! copy {
-            ($field:ident, $range:expr) => {
-                for item in &scene.$field[$range.clone()] {
-                    let mut item = *item;
-                    item.bounds = item.bounds + offset;
-                    item.content_mask.bounds = item.content_mask.bounds + offset;
-                    local.$field.push(item);
-                }
-            };
-        }
-        for batch in batches {
-            match batch {
-                PrimitiveBatch::Quads(range) => copy!(quads, range),
-                PrimitiveBatch::Underlines(range) => copy!(underlines, range),
-                PrimitiveBatch::MonochromeSprites { range, .. } => {
-                    for item in &scene.monochrome_sprites[range.clone()] {
-                        let mut item = *item;
-                        item.transformation.translation[0] += offset.x.0;
-                        item.transformation.translation[1] += offset.y.0;
-                        item.content_mask.bounds = item.content_mask.bounds + offset;
-                        local.monochrome_sprites.push(item);
-                    }
-                }
-                PrimitiveBatch::PolychromeSprites { range, .. } => copy!(polychrome_sprites, range),
-                _ => anyhow::bail!("unsupported cached foreground batch"),
-            }
-        }
-        let batches = local.batches().collect::<Vec<_>>();
-        let resources = self.resources.as_mut().context("foreground resources")?;
-        let target = resources.render_target.replace(foreground.texture.clone());
-        let view = resources
-            .render_target_view
-            .replace(foreground.target.clone());
-        let compose = std::mem::replace(&mut resources.compose_prefix, false);
-        let viewport = std::mem::replace(
-            &mut resources.viewport,
-            D3D11_VIEWPORT {
-                Width: size.0 as f32,
-                Height: size.1 as f32,
-                MinDepth: 0.,
-                MaxDepth: 1.,
-                ..Default::default()
-            },
-        );
-        let work = self.work;
-        self.pipelines.uploaded_revision = None;
-        let result = (|| {
-            self.pre_draw(&[0.; 4], false)?;
-            if let Some(backdrop) = backdrop {
-                let source = D3D11_BOX {
-                    left: bounds.left as u32,
-                    top: bounds.top as u32,
-                    front: 0,
-                    right: bounds.right as u32,
-                    bottom: bounds.bottom as u32,
-                    back: 1,
-                };
-                unsafe {
-                    devices.device_context.CopySubresourceRegion(
-                        &foreground.texture,
-                        0,
-                        0,
-                        0,
-                        0,
-                        backdrop,
-                        0,
-                        Some(&source),
-                    );
-                }
-            }
-            self.upload_scene_buffers(&local)?;
-            self.globals.batch_params.prepare(
-                &devices.device,
-                &devices.device_context,
-                &batches,
-            )?;
-            for (index, batch) in batches.iter().enumerate() {
-                self.globals.batch_params.active = index;
-                match batch {
-                    PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
-                    PrimitiveBatch::Underlines(range) => {
-                        self.draw_underlines(range.start, range.len())
-                    }
-                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                        self.draw_monochrome_sprites(*texture_id, range.start, range.len())
-                    }
-                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                        self.draw_polychrome_sprites(*texture_id, range.start, range.len())
-                    }
-                    _ => anyhow::bail!("unsupported cached foreground batch"),
-                }?;
-            }
-            Ok(())
-        })();
-        let resources = self.resources.as_mut().context("foreground resources")?;
-        resources.render_target = target;
-        resources.render_target_view = view;
-        resources.compose_prefix = compose;
-        resources.viewport = viewport;
-        unsafe {
-            devices
-                .device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
-        }
-        self.globals.last_params = None;
-        self.pipelines.uploaded_revision = None;
-        self.work = work;
-        result?;
-        Ok(foreground)
-    }
-
-    fn save_scene_prefix(&mut self, key: (u64, usize, bool), dirty: Option<RECT>) -> Result<()> {
+    fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_mut().context("resources missing")?;
-        let target = resources
-            .render_target
-            .as_ref()
-            .context("render target missing")?;
-        unsafe {
-            if resources.prefix.is_none() {
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                target.GetDesc(&mut desc);
-                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-                desc.MiscFlags = 0;
-                devices
-                    .device
-                    .CreateTexture2D(&desc, None, Some(&mut resources.prefix))?;
-                devices.device.CreateShaderResourceView(
-                    resources.prefix.as_ref().context("prefix texture")?,
-                    None,
-                    Some(&mut resources.prefix_view),
-                )?;
-            }
-            // CopyResource accepts a bound render target, so the copy does not
-            // require changing output-merger bindings between batches.
-            let prefix = resources.prefix.as_ref().context("scene prefix missing")?;
-            if let Some(rect) = dirty {
-                let region = D3D11_BOX {
-                    left: rect.left as u32,
-                    top: rect.top as u32,
-                    front: 0,
-                    right: rect.right as u32,
-                    bottom: rect.bottom as u32,
-                    back: 1,
-                };
-                devices.device_context.CopySubresourceRegion(
-                    prefix,
-                    0,
-                    region.left,
-                    region.top,
-                    0,
-                    target,
-                    0,
-                    Some(&region),
-                );
-                self.work.copy_pixels +=
-                    u64::from(region.right - region.left) * u64::from(region.bottom - region.top);
-            } else {
-                devices.device_context.CopyResource(prefix, target);
-                self.work.copy_pixels += u64::from(self.width) * u64::from(self.height);
-            }
-            self.work.copies += 1;
-        }
-        resources.prefix_key = Some(key);
-        Ok(())
-    }
-
-    /// Render `scene` to an offscreen CPU image **without presenting** so
-    /// the window need never be shown or visible (the macOS headless path
-    /// goes through MetalRenderer; this is the Windows analogue). Draws into
-    /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
-    /// texture, maps it, and converts BGRA to RGBA.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn render_to_image(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<image::RgbaImage> {
-        // A pending device-lost recovery (`skip_draws`) leaves the atlas holding
-        // tile references from the previous device; drawing before the forced
-        // re-render rebuilds them panics in `DirectXAtlasTextures::texture`.
-        anyhow::ensure!(
-            !self.skip_draws,
-            "render_to_image unavailable while recovering from a lost device"
-        );
-        self.render(scene, background_appearance, false)?;
-        self.read_render_target()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    fn read_render_target(&self) -> Result<image::RgbaImage> {
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let device = &devices.device;
-        let context = &devices.device_context;
         let resources = self.resources.as_ref().context("resources missing")?;
-        let render_target = resources
-            .render_target
-            .as_ref()
-            .context("render target missing")?;
-
-        // A CPU-readable copy of the render target.
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { render_target.GetDesc(&mut desc) };
-        let width = desc.Width;
-        let height = desc.Height;
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-            MipLevels: 1,
-            ArraySize: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            ..desc
+        // Equal endpoints collapse every shader depth to the same value.
+        let viewport = D3D11_VIEWPORT {
+            MinDepth: minimum_depth,
+            MaxDepth: maximum_depth,
+            ..resources.viewport
         };
-        let mut staging: Option<ID3D11Texture2D> = None;
-        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
-        let staging = staging.context("creating staging texture")?;
-        unsafe { context.CopyResource(&staging, render_target) };
-
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-        let row_bytes = (width as usize) * 4;
-        let mut pixels = vec![0u8; row_bytes * height as usize];
-        // SAFETY: `Map` succeeded, so `pData` points at `RowPitch * height`
-        // readable bytes for as long as the mapping is held, and `RowPitch >=
-        // row_bytes` (it only ever adds trailing padding). `pixels` is sized
-        // `row_bytes * height`, so every copy stays in bounds on both sides,
-        // and the regions cannot overlap (`pixels` is a fresh allocation).
         unsafe {
-            let src = mapped.pData as *const u8;
-            for row in 0..height as usize {
-                let s = src.add(row * mapped.RowPitch as usize);
-                let d = pixels.as_mut_ptr().add(row * row_bytes);
-                std::ptr::copy_nonoverlapping(s, d, row_bytes);
-            }
-            context.Unmap(&staging, 0);
-        }
-        // The render target is BGRA; image::RgbaImage expects RGBA.
-        for px in pixels.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
-        image::RgbaImage::from_raw(width, height, pixels)
-            .context("Failed to build RgbaImage from staging readback")
+            devices
+                .device_context
+                .RSSetViewports(Some(slice::from_ref(&viewport)))
+        };
+        Ok(())
     }
 
-    pub(crate) fn chart_display_changed(&mut self) {
-        if let Some(comp) = &mut self.direct_composition {
-            comp.charts.display_changed();
-        }
+    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines.opaque_quad_pipeline.draw(
+            &devices.device_context,
+            &self.pipelines.quad_pipeline,
+            self.globals
+                .batch_params
+                .legacy
+                .as_ref()
+                .context("batch params buffer missing")?,
+            quad_count as u32,
+        )
     }
 
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
@@ -1614,9 +470,13 @@ impl DirectXRenderer {
             return Ok(());
         }
         self.atlas.finish_page_updates(false);
-        self.release_path_targets();
+        if let Some(comp) = &mut self.direct_composition {
+            comp.charts.resize_surfaces(width, height);
+        }
         self.width = width;
         self.height = height;
+        self.scroll_blocks_charts = false;
+        self.scroll_blocks_until = None;
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1633,7 +493,7 @@ impl DirectXRenderer {
             resources
                 .swap_chain
                 .ResizeBuffers(
-                    BUFFER_COUNT as u32,
+                    flip_buffer_count(width, height) as u32,
                     width,
                     height,
                     RENDER_TARGET_FORMAT,
@@ -1643,6 +503,14 @@ impl DirectXRenderer {
         }
 
         resources.recreate_resources(devices, width, height)?;
+        if chart_composition::diagnostics()
+            && let Ok(desc) = unsafe { resources.swap_chain.GetDesc1() }
+        {
+            println!(
+                "{{\"event\":\"gpu-flip-buffers\",\"width\":{width},\"height\":{height},\"count\":{}}}",
+                desc.BufferCount
+            );
+        }
 
         unsafe {
             devices
@@ -1677,6 +545,43 @@ impl DirectXRenderer {
                 &devices.device_context,
                 &scene.quads,
             )?;
+        }
+
+        if !scene.paths.is_empty() {
+            let mut paints = Vec::with_capacity(scene.paths.len());
+            let mut curves = Vec::new();
+            let mut tiles = Vec::new();
+            for path in &scene.paths {
+                path.append_to(&mut paints, &mut curves, &mut tiles);
+            }
+
+            self.pipelines.path_tile_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &tiles,
+            )?;
+            self.pipelines
+                .path_curves
+                .write(&devices.device, &devices.device_context, &curves)?;
+            self.pipelines
+                .path_paints
+                .write(&devices.device, &devices.device_context, &paints)?;
+            let uploaded = &self.pipelines.path_tile_pipeline.upload_bytes;
+            let bytes =
+                std::mem::size_of_val(curves.as_slice()) + std::mem::size_of_val(paints.as_slice());
+            uploaded.set(uploaded.get().wrapping_add(bytes as u64));
+            let buffers = [
+                self.pipelines.path_curves.view.clone(),
+                self.pipelines.path_paints.view.clone(),
+            ];
+            unsafe {
+                devices
+                    .device_context
+                    .VSSetShaderResources(4, Some(&buffers));
+                devices
+                    .device_context
+                    .PSSetShaderResources(4, Some(&buffers));
+            }
         }
 
         if !reuse_static && !scene.underlines.is_empty() {
@@ -1715,256 +620,25 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    fn draw_shadows(&mut self, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
+    fn draw_paths(&mut self, tile_range: Range<usize>) -> Result<()> {
+        if tile_range.is_empty() {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.shadow_pipeline.draw_range(
-            &devices.device_context,
-            &self.globals.batch_params,
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.quad_pipeline.draw_range(
-            &devices.device_context,
-            &self.globals.batch_params,
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn release_path_targets(&mut self) {
-        if let Some(resources) = self.resources.as_mut()
-            && resources.paths.take().is_some()
-            && let Some(devices) = &self.devices
-        {
-            // The path sprite's SRV may still be bound after its last draw.
-            unsafe {
-                devices
-                    .device_context
-                    .VSSetShaderResources(0, Some(&[None]));
-                devices
-                    .device_context
-                    .PSSetShaderResources(0, Some(&[None]));
-            }
-            path_target_trace("release", self.width, self.height);
-        }
-    }
-
-    fn draw_paths_to_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        self.work.clears += 1;
-        self.work.resolves += 1;
-        self.work.resolve_pixels += u64::from(self.width) * u64::from(self.height);
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_mut().context("resources missing")?;
-        let targets = match &mut resources.paths {
-            Some(targets) => targets,
-            slot @ None => {
-                let targets = PathTargets::new(&devices.device, self.width, self.height)?;
-                path_target_trace("create", self.width, self.height);
-                slot.insert(targets)
-            }
-        };
-        // Clear intermediate MSAA texture
         unsafe {
             devices
                 .device_context
-                .ClearRenderTargetView(targets.rtv.as_ref().unwrap(), &[0.0; 4]);
-            // Set intermediate MSAA texture as render target
-            devices
-                .device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&targets.rtv)), None);
-        }
-
-        // Collect all vertices and sprites for a single draw call
-        let mut vertices = Vec::new();
-
-        for path in paths {
-            vertices.extend(path.vertices.iter().map(|v| PathRasterizationSprite {
-                xy_position: v.xy_position,
-                st_position: v.st_position,
-                color: path.color,
-                bounds: path.clipped_bounds(),
-            }));
-        }
-
-        self.pipelines.path_rasterization_pipeline.update_buffer(
-            &devices.device,
-            &devices.device_context,
-            &vertices,
-        )?;
-
-        self.pipelines.path_rasterization_pipeline.draw(
-            &devices.device_context,
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            vertices.len() as u32,
-            1,
-        )?;
-
-        // Resolve MSAA to non-MSAA intermediate texture
-        unsafe {
-            devices.device_context.ResolveSubresource(
-                &targets.resolved,
-                0,
-                &targets.msaa,
-                0,
-                RENDER_TARGET_FORMAT,
-            );
-            // Restore main render target
-            devices
-                .device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
-        }
-
-        Ok(())
-    }
-
-    fn draw_paths_from_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
-        let Some(first_path) = paths.first() else {
-            return Ok(());
+                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params.legacy)))
         };
-
-        // When copying paths from the intermediate texture to the drawable,
-        // each pixel must only be copied once, in case of transparent paths.
-        //
-        // If all paths have the same draw order, then their bounds are all
-        // disjoint, so we can copy each path's bounds individually. If this
-        // batch combines different draw orders, we perform a single copy
-        // for a minimal spanning rect.
-        let sprites = if paths.last().unwrap().order == first_path.order {
-            paths
-                .iter()
-                .map(|path| PathSprite {
-                    bounds: path.clipped_bounds(),
-                })
-                .collect::<Vec<_>>()
-        } else {
-            let mut bounds = first_path.clipped_bounds();
-            for path in paths.iter().skip(1) {
-                bounds = bounds.union(&path.clipped_bounds());
-            }
-            vec![PathSprite { bounds }]
-        };
-
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
-        self.pipelines.path_sprite_pipeline.update_buffer(
-            &devices.device,
+        self.pipelines.path_tile_pipeline.draw_range(
             &devices.device_context,
-            &sprites,
-        )?;
-
-        // Draw the sprites with the path texture
-        self.pipelines.path_sprite_pipeline.draw_with_texture(
-            &devices.device_context,
-            slice::from_ref(
-                &resources
-                    .paths
-                    .as_ref()
-                    .context("path targets missing")?
-                    .srv,
-            ),
-            slice::from_ref(&self.globals.sampler),
-            sprites.len() as u32,
-        )
-    }
-
-    fn draw_underlines(&mut self, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.underline_pipeline.draw_range(
-            &devices.device_context,
-            &self.globals.batch_params,
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_monochrome_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
-        };
-        self.pipelines.mono_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            &self.globals.batch_params,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-            None,
-        )
-    }
-
-    fn draw_subpixel_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
-        };
-        self.pipelines.subpixel_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            &self.globals.batch_params,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-            None,
-        )
-    }
-
-    fn draw_polychrome_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
-        };
-        self.pipelines.poly_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            &self.globals.batch_params,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-            self.resources
+            self.globals
+                .batch_params
+                .legacy
                 .as_ref()
-                .is_some_and(|r| r.compose_prefix)
-                .then_some(&self.globals.replacement_blend),
+                .context("batch params buffer missing")?,
+            tile_range.start as u32,
+            tile_range.len() as u32,
         )
     }
 
@@ -1988,21 +662,30 @@ impl DirectXRenderer {
             0x8086 => "Intel Corporation".to_string(),
             id => format!("Unknown Vendor (ID: {:#X})", id),
         };
-        let driver_version = match desc.VendorId {
-            0x10DE => nvidia::get_driver_version(),
-            0x1002 => amd::get_driver_version(),
-            // For Intel and other vendors, we use the DXGI API to get the driver version.
-            _ => dxgi::get_driver_version(&devices.adapter),
-        }
-        .context("Failed to get gpu driver info")
-        .log_err()
-        .unwrap_or("Unknown Driver".to_string());
+        let driver_version = unsafe { devices.adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+            .map(|version| {
+                format!(
+                    "{}.{}.{}.{}",
+                    version >> 48,
+                    (version >> 32) & 0xFFFF,
+                    (version >> 16) & 0xFFFF,
+                    version & 0xFFFF
+                )
+            })
+            .context("Failed to get gpu driver info")
+            .log_err()
+            .unwrap_or("Unknown Driver".to_string());
         Ok(GpuSpecs {
             is_software_emulated,
             device_name,
             driver_name,
             driver_info: driver_version,
         })
+    }
+
+    pub(crate) fn adapter_target(&self) -> Option<gpui::WindowsAdapterTarget> {
+        let devices = self.devices.as_ref()?;
+        crate::directx_devices::adapter_target(&devices.adapter)
     }
 
     pub(crate) fn get_font_info() -> &'static FontInfo {
@@ -2021,7 +704,9 @@ impl DirectXRenderer {
     }
 
     pub(crate) fn mark_drawable(&mut self) {
-        self.skip_draws = false;
+        if self.devices.is_some() && self.resources.is_some() {
+            self.skip_draws = false;
+        }
     }
 }
 
@@ -2034,19 +719,21 @@ impl DirectXResources {
         hwnd_swap_chain: bool,
     ) -> Result<Self> {
         let swap_chain = if hwnd_swap_chain {
-            create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height)?
+            create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height)
         } else {
             create_swap_chain_for_composition(
                 &devices.dxgi_factory,
                 &devices.device,
                 width,
                 height,
-            )?
-        };
+            )
+        }
+        .map_err(device_fallback::at(Stage::SwapChain))?;
 
         let (render_target, render_target_view, viewport) =
-            create_resources(devices, &swap_chain, width, height)?;
-        if std::env::var_os("ARGUS_GPUI_DIAGNOSTICS").is_some()
+            create_resources(devices, &swap_chain, width, height)
+                .map_err(device_fallback::at(Stage::RenderTarget))?;
+        if chart_composition::diagnostics()
             && let Ok(desc) = unsafe { swap_chain.GetDesc1() }
         {
             println!(
@@ -2054,8 +741,10 @@ impl DirectXResources {
                 desc.Format.0, desc.AlphaMode.0
             );
         }
-        let rasterizer = create_rasterizer_state(&devices.device, false)?;
-        let prefix_scissor = create_rasterizer_state(&devices.device, true)?;
+        let rasterizer = create_rasterizer_state(&devices.device, false)
+            .map_err(device_fallback::at(Stage::Rasterizer))?;
+        let prefix_scissor = create_rasterizer_state(&devices.device, true)
+            .map_err(device_fallback::at(Stage::Rasterizer))?;
         unsafe {
             devices.device_context.RSSetState(&rasterizer);
         }
@@ -2065,16 +754,27 @@ impl DirectXResources {
             prefix: None,
             prefix_view: None,
             compose_prefix: false,
-            restore_regions: Vec::new(),
+            target_origin: [0; 2],
             prefix_key: None,
+            prefix_generation: 0,
+            backdrop_damage: None,
             prefix_snapshot: None,
             prefix_scissor,
             rasterizer,
             suffix_damage: None,
+            suffix_snapshot: None,
+            spare: Vec::new(),
+            last: None,
+            streak: false,
+            frames: Frames::new(flip_buffer_count(width, height)),
             present_dirty: None,
+            do_not_wait_supported: true,
             render_target: Some(render_target),
             render_target_view,
-            paths: None,
+            depth_stencil_view: None,
+            scroll_copy: None,
+            scroll_copy_retry_at: None,
+            scroll_scratch: Default::default(),
             viewport,
         })
     }
@@ -2089,37 +789,65 @@ impl DirectXResources {
         self.prefix = None;
         self.prefix_view = None;
         self.compose_prefix = false;
-        self.restore_regions.clear();
-        self.prefix_key = None;
-        self.prefix_snapshot = None;
-        self.suffix_damage = None;
+        self.forget();
+        self.frames = Frames::new(flip_buffer_count(width, height));
         self.present_dirty = None;
         let (render_target, render_target_view, viewport) =
             create_resources(devices, &self.swap_chain, width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
-        self.paths = None;
+        self.depth_stencil_view = None;
+        self.scroll_scratch = Default::default();
         self.viewport = viewport;
         Ok(())
+    }
+
+    /// Nothing drawn before can be trusted: neither the render target's
+    /// buffers nor the cached prefix.
+    fn forget(&mut self) {
+        self.backdrop_damage = None;
+        self.prefix_key = None;
+        self.prefix_snapshot = None;
+        self.scroll_copy = None;
+        self.scroll_copy_retry_at = None;
+        self.forget_frames();
+    }
+
+    /// The ink of `batches`, in the buffers of a replaced snapshot.
+    fn snapshot(
+        &mut self,
+        scene: &Scene,
+        batches: &[PrimitiveBatch],
+    ) -> Option<scene_cache::Snapshot> {
+        let mut snapshot = self.spare.pop().unwrap_or_default();
+        if snapshot.fill(scene, batches) {
+            Some(snapshot)
+        } else {
+            self.spare.push(snapshot);
+            None
+        }
+    }
+
+    fn recycle(&mut self, snapshot: Option<scene_cache::Snapshot>) {
+        if let Some(snapshot) = snapshot
+            && self.spare.len() < 3
+        {
+            self.spare.push(snapshot);
+        }
+    }
+
+    /// What the buffers hold and how the last frame was drawn are unknown;
+    /// the cached prefix stays valid.
+    fn forget_frames(&mut self) {
+        self.suffix_damage = None;
+        self.suffix_snapshot = None;
+        self.last = None;
+        self.streak = false;
+        self.frames.forget();
     }
 }
 
 impl DirectXRenderPipelines {
-    fn stats(&self) -> (u64, u64) {
-        let values = [
-            self.shadow_pipeline.stats(),
-            self.quad_pipeline.stats(),
-            self.path_rasterization_pipeline.stats(),
-            self.path_sprite_pipeline.stats(),
-            self.underline_pipeline.stats(),
-            self.mono_sprites.stats(),
-            self.subpixel_sprites.stats(),
-            self.poly_sprites.stats(),
-        ];
-        values
-            .into_iter()
-            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-    }
     pub fn new(device: &ID3D11Device) -> Result<Self> {
         let shadow_pipeline = PipelineState::new(
             device,
@@ -2135,20 +863,15 @@ impl DirectXRenderPipelines {
             64,
             create_blend_state(device)?,
         )?;
-        let path_rasterization_pipeline = PipelineState::new(
+        let path_tile_pipeline = PipelineState::new(
             device,
-            "path_rasterization_pipeline",
-            ShaderModule::PathRasterization,
-            32,
-            create_blend_state_for_path_rasterization(device)?,
+            "path_tile_pipeline",
+            ShaderModule::PathTile,
+            64,
+            create_blend_state(device)?,
         )?;
-        let path_sprite_pipeline = PipelineState::new(
-            device,
-            "path_sprite_pipeline",
-            ShaderModule::PathSprite,
-            4,
-            create_blend_state_for_path_sprite(device)?,
-        )?;
+        let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
+        let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
         let underline_pipeline = PipelineState::new(
             device,
             "underline_pipeline",
@@ -2177,13 +900,16 @@ impl DirectXRenderPipelines {
             16,
             create_over_blend_state(device, D3D11_BLEND_ONE)?,
         )?;
+        let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
             uploaded_revision: None,
             shadow_pipeline,
             quad_pipeline,
-            path_rasterization_pipeline,
-            path_sprite_pipeline,
+            opaque_quad_pipeline,
+            path_tile_pipeline,
+            path_curves,
+            path_paints,
             underline_pipeline,
             mono_sprites,
             subpixel_sprites,
@@ -2198,27 +924,75 @@ impl DirectComposition {
         hwnd: HWND,
         swap_chain: Option<&IDXGISwapChain1>,
     ) -> Result<Option<Self>> {
+        Self::for_window_after(devices, hwnd, swap_chain, None, || {})
+    }
+
+    /// As `for_window`, taking a window over from another device.
+    /// `before_target` runs once the composition device exists, right before
+    /// the window's target is made, and releases the target it replaces.
+    /// `previous` is the swap chain that showed the window so far: its frame
+    /// covers the window while the compositor first reads `swap_chain`.
+    fn for_window_after(
+        devices: &DirectXRendererDevices,
+        hwnd: HWND,
+        swap_chain: Option<&IDXGISwapChain1>,
+        previous: Option<&IDXGISwapChain1>,
+        before_target: impl FnOnce(),
+    ) -> Result<Option<Self>> {
         let Some(dxgi) = &devices.dxgi_device else {
             return Ok(None);
         };
-        let mut charts = chart_composition::ChartComposition::new(dxgi);
+        let mut charts = chart_composition::ChartComposition::new(dxgi, hwnd);
         if swap_chain.is_none() && !charts.enabled() {
             return Ok(None);
         }
         let create = || -> Result<Self> {
-            let comp_device = if swap_chain.is_some() && charts.enabled() {
-                unsafe { DCompositionCreateDevice3(dxgi) }.or_else(|_| {
+            let comp_device = if charts.enabled() {
+                unsafe { DCompositionCreateDevice3(dxgi) }.or_else(|error| {
+                    if swap_chain.is_none() {
+                        return Err(error.into());
+                    }
                     charts.disable();
                     get_comp_device(dxgi)
                 })?
             } else {
                 get_comp_device(dxgi)?
             };
+            before_target();
             unsafe {
-                let comp_target = comp_device.CreateTargetForHwnd(hwnd, true)?;
+                let comp_target = comp_device.CreateTargetForHwnd(hwnd, false)?;
                 let swap_visual = if let Some(chain) = swap_chain {
                     let visual = comp_device.CreateVisual()?;
                     visual.SetContent(chain)?;
+                    if let Some(previous) = previous {
+                        // The compositor shows nothing of a swap chain for
+                        // the first passes after it enters a tree; that of
+                        // the software rasterizer stayed empty for two of
+                        // them. The old frame covers the window meanwhile,
+                        // with one pixel of the new chain over it (a corner
+                        // of the window, the same in both frames) for the
+                        // compositor to read the chain.
+                        let cover = comp_device.CreateVisual()?;
+                        let old = comp_device.CreateVisual()?;
+                        old.SetContent(previous)?;
+                        let first = comp_device.CreateVisual()?;
+                        first.SetContent(chain)?;
+                        let pixel = comp_device.CreateRectangleClip()?;
+                        pixel.SetLeft2(0.)?;
+                        pixel.SetTop2(0.)?;
+                        pixel.SetRight2(1.)?;
+                        pixel.SetBottom2(1.)?;
+                        first.SetClip(&pixel)?;
+                        cover.AddVisual(&old, false, None)?;
+                        cover.AddVisual(&first, true, &old)?;
+                        comp_target.SetRoot(&cover)?;
+                        comp_device.Commit()?;
+                        for _ in 0..TAKEOVER_PASSES {
+                            if windows::Win32::Graphics::Dwm::DwmFlush().is_err() {
+                                break;
+                            }
+                        }
+                    }
                     comp_target.SetRoot(&visual)?;
                     comp_device.Commit()?;
                     Some(visual)
@@ -2231,6 +1005,9 @@ impl DirectComposition {
                     comp_device,
                     comp_target,
                     swap_visual,
+                    flat: None,
+                    overlay: None,
+                    overlay_unavailable: false,
                     charts,
                 })
             }
@@ -2284,6 +1061,7 @@ impl DirectXGlobalElements {
         Ok(Self {
             last_params: None,
             replacement_blend: replacement_blend.context("replacement blend state")?,
+            coverage_blend: create_blend_state(device)?,
             global_params_buffer,
             batch_params,
             sampler,
@@ -2299,9 +1077,13 @@ struct GlobalParams {
     grayscale_enhanced_contrast: f32,
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
+    depth_scale: f32,
     compose_prefix: u32,
     linear_area_filter: u32,
-    _pad: u32,
+    /// Added to target rows where a coverage image's ink dithers by window
+    /// row (the shaders read only `y`; the pair fits the last 16 bytes).
+    target_origin: [i32; 2],
+    _padding: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2313,156 +1095,77 @@ struct BatchParams {
 
 const _: () = assert!(std::mem::size_of::<BatchParams>() == 16);
 
-// D3D11.1 constant-buffer windows are aligned to 16 shader constants (256 bytes).
-// Keep each buffer within the 4096-constant shader limit, regardless of scene size.
-const CONSTANTS_PER_BATCH: usize = 16;
-const BATCHES_PER_BUFFER: usize =
-    D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT as usize / CONSTANTS_PER_BATCH;
-#[derive(Clone, Copy)]
-#[repr(C, align(16))]
-struct BatchSlot {
-    start_index: u32,
-    padding: [u32; CONSTANTS_PER_BATCH * 4 - 1],
+struct StructuredBuffer<T> {
+    label: &'static str,
+    buffer: ID3D11Buffer,
+    capacity: usize,
+    view: Option<ID3D11ShaderResourceView>,
+    _marker: std::marker::PhantomData<T>,
 }
-struct BatchConstants {
-    legacy: Option<ID3D11Buffer>,
-    context: Option<ID3D11DeviceContext1>,
-    buffers: Vec<Option<ID3D11Buffer>>,
-    indices: Vec<u32>,
-    staging: Vec<BatchSlot>,
-    active: usize,
-}
-impl BatchConstants {
-    fn new(device: &ID3D11Device) -> Result<Self> {
-        let legacy = create_constant_buffer::<BatchParams>(device)?;
-        let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
-        let offsetting = unsafe {
-            device.CheckFeatureSupport(
-                D3D11_FEATURE_D3D11_OPTIONS,
-                (&mut options as *mut D3D11_FEATURE_DATA_D3D11_OPTIONS).cast(),
-                std::mem::size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.ConstantBufferOffsetting.as_bool();
-        let context = if offsetting {
-            unsafe { device.GetImmediateContext() }
-                .ok()
-                .and_then(|context| context.cast().ok())
-        } else {
-            None
-        };
-        if std::env::var_os("ARGUS_GPUI_DIAGNOSTICS").is_some() {
-            println!(
-                "{{\"event\":\"gpu-batch-constants\",\"offsetting\":{}}}",
-                context.is_some()
-            );
-        }
-        Ok(Self {
-            legacy,
-            context,
-            buffers: Vec::new(),
-            indices: Vec::new(),
-            staging: Vec::new(),
-            active: 0,
+
+impl<T> StructuredBuffer<T> {
+    fn new(device: &ID3D11Device, label: &'static str, capacity: usize) -> Result<Self> {
+        let buffer = create_buffer(device, std::mem::size_of::<T>(), capacity)?;
+        let view = create_buffer_view(device, &buffer)?;
+        Ok(StructuredBuffer {
+            label,
+            buffer,
+            capacity,
+            view,
+            _marker: std::marker::PhantomData,
         })
     }
-    fn prepare(
+
+    fn write(
         &mut self,
         device: &ID3D11Device,
-        context: &ID3D11DeviceContext,
-        batches: &[PrimitiveBatch],
+        device_context: &ID3D11DeviceContext,
+        data: &[T],
     ) -> Result<()> {
-        if self.context.is_none() {
-            return Ok(());
-        }
-        let indices = batches
-            .iter()
-            .map(|batch| match batch {
-                PrimitiveBatch::Shadows(range)
-                | PrimitiveBatch::Quads(range)
-                | PrimitiveBatch::Underlines(range) => range.start as u32,
-                PrimitiveBatch::MonochromeSprites { range, .. }
-                | PrimitiveBatch::SubpixelSprites { range, .. }
-                | PrimitiveBatch::PolychromeSprites { range, .. } => range.start as u32,
-                PrimitiveBatch::Paths(_) | PrimitiveBatch::Surfaces(_) => 0,
-            })
-            .collect::<Vec<_>>();
-        if self.indices == indices {
-            return Ok(());
-        }
-        self.staging.clear();
-        self.staging
-            .extend(indices.iter().map(|&start_index| BatchSlot {
-                start_index,
-                padding: [0; CONSTANTS_PER_BATCH * 4 - 1],
-            }));
-        for (index, slots) in self.staging.chunks(BATCHES_PER_BUFFER).enumerate() {
-            if self.buffers.len() <= index {
-                self.buffers
-                    .push(create_constant_buffer::<[BatchSlot; BATCHES_PER_BUFFER]>(
-                        device,
-                    )?);
-            }
-            update_buffer(
-                context,
-                self.buffers[index]
-                    .as_ref()
-                    .context("batch constant buffer missing")?,
-                slots,
-            )?;
-        }
-        self.indices = indices;
-        Ok(())
+        self.ensure_capacity(device, data.len())?;
+        update_buffer(device_context, &self.buffer, data)
     }
-    fn bind(&self, context: &ID3D11DeviceContext, first_instance: u32) -> Result<()> {
-        if let Some(context1) = &self.context {
+
+    fn ensure_capacity(&mut self, device: &ID3D11Device, len: usize) -> Result<()> {
+        if self.capacity < len {
+            let element_size = std::mem::size_of::<T>().max(1);
+            let required_size = len.checked_mul(element_size);
             anyhow::ensure!(
-                self.indices.get(self.active) == Some(&first_instance),
-                "batch constant index mismatch"
+                required_size.is_some_and(|size| size <= MAX_INSTANCE_BUFFER_SIZE),
+                "{} buffer needs {len} elements of {element_size} bytes, above the maximum of {MAX_INSTANCE_BUFFER_SIZE} bytes",
+                self.label
             );
-            let buffer = &self.buffers[self.active / BATCHES_PER_BUFFER];
-            let first = ((self.active % BATCHES_PER_BUFFER) * CONSTANTS_PER_BATCH) as u32;
-            let count = CONSTANTS_PER_BATCH as u32;
-            unsafe {
-                context1.VSSetConstantBuffers1(
-                    1,
-                    1,
-                    Some(buffer as *const Option<ID3D11Buffer>),
-                    Some(&first),
-                    Some(&count),
-                );
-            }
-            Ok(())
-        } else {
-            update_batch_start(
-                context,
-                self.legacy
-                    .as_ref()
-                    .context("batch constant buffer missing")?,
-                first_instance,
-            )
+            let new_capacity = len
+                .next_power_of_two()
+                .min(MAX_INSTANCE_BUFFER_SIZE / element_size);
+            log::debug!(
+                "Updating {} buffer size from {} to {}",
+                self.label,
+                self.capacity,
+                new_capacity
+            );
+            let buffer = create_buffer(device, std::mem::size_of::<T>(), new_capacity)?;
+            let view = create_buffer_view(device, &buffer)?;
+            self.buffer = buffer;
+            self.view = view;
+            self.capacity = new_capacity;
         }
+        Ok(())
     }
 }
 
 struct PipelineState<T> {
+    initial_size: usize,
     draw_calls: std::cell::Cell<u64>,
     upload_bytes: std::cell::Cell<u64>,
-    label: &'static str,
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
-    buffer: ID3D11Buffer,
-    buffer_size: usize,
-    view: Option<ID3D11ShaderResourceView>,
+    instances: StructuredBuffer<T>,
     blend_state: ID3D11BlendState,
-    _marker: std::marker::PhantomData<T>,
+    depth_stencil_state: ID3D11DepthStencilState,
 }
 
 impl<T> PipelineState<T> {
-    fn stats(&self) -> (u64, u64) {
-        (self.draw_calls.get(), self.upload_bytes.get())
-    }
     fn new(
         device: &ID3D11Device,
         label: &'static str,
@@ -2472,26 +1175,24 @@ impl<T> PipelineState<T> {
     ) -> Result<Self> {
         let vertex = {
             let raw_shader = RawShaderBytes::new(shader_module, ShaderTarget::Vertex)?;
-            create_vertex_shader(device, raw_shader.as_bytes())?
+            create_vertex_shader(device, raw_shader.as_bytes())
+                .map_err(device_fallback::at(Stage::Pipeline(label)))?
         };
         let fragment = {
             let raw_shader = RawShaderBytes::new(shader_module, ShaderTarget::Fragment)?;
-            create_fragment_shader(device, raw_shader.as_bytes())?
+            create_fragment_shader(device, raw_shader.as_bytes())
+                .map_err(device_fallback::at(Stage::Pipeline(label)))?
         };
-        let buffer = create_buffer(device, std::mem::size_of::<T>(), buffer_size)?;
-        let view = create_buffer_view(device, &buffer)?;
 
         Ok(PipelineState {
-            draw_calls: std::cell::Cell::new(0),
-            upload_bytes: std::cell::Cell::new(0),
-            label,
+            initial_size: buffer_size,
+            draw_calls: Default::default(),
+            upload_bytes: Default::default(),
             vertex,
             fragment,
-            buffer,
-            buffer_size,
-            view,
+            instances: StructuredBuffer::new(device, label, buffer_size)?,
             blend_state,
-            _marker: std::marker::PhantomData,
+            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
         })
     }
 
@@ -2501,31 +1202,7 @@ impl<T> PipelineState<T> {
         device_context: &ID3D11DeviceContext,
         data: &[T],
     ) -> Result<()> {
-        if self.buffer_size < data.len() {
-            let element_size = std::mem::size_of::<T>();
-            let required_size = std::mem::size_of_val(data);
-            anyhow::ensure!(
-                required_size <= MAX_INSTANCE_BUFFER_SIZE,
-                "{} buffer needs {required_size} bytes, above the maximum of {MAX_INSTANCE_BUFFER_SIZE}",
-                self.label
-            );
-            let new_buffer_size = data
-                .len()
-                .next_power_of_two()
-                .min(MAX_INSTANCE_BUFFER_SIZE / element_size);
-            log::debug!(
-                "Updating {} buffer size from {} to {}",
-                self.label,
-                self.buffer_size,
-                new_buffer_size
-            );
-            let buffer = create_buffer(device, std::mem::size_of::<T>(), new_buffer_size)?;
-            let view = create_buffer_view(device, &buffer)?;
-            self.buffer = buffer;
-            self.view = view;
-            self.buffer_size = new_buffer_size;
-        }
-        update_buffer(device_context, &self.buffer, data)?;
+        self.instances.write(device, device_context, data)?;
         self.upload_bytes.set(
             self.upload_bytes
                 .get()
@@ -2534,130 +1211,99 @@ impl<T> PipelineState<T> {
         Ok(())
     }
 
-    fn draw(
-        &self,
-        device_context: &ID3D11DeviceContext,
-        topology: D3D_PRIMITIVE_TOPOLOGY,
-        vertex_count: u32,
-        instance_count: u32,
-    ) -> Result<()> {
-        set_pipeline_state(
-            device_context,
-            slice::from_ref(&self.view),
-            topology,
-            &self.vertex,
-            &self.fragment,
-            &self.blend_state,
-        );
-        unsafe {
-            self.draw_calls.set(self.draw_calls.get().wrapping_add(1));
-            device_context.DrawInstanced(vertex_count, instance_count, 0, 0);
-        }
-        Ok(())
-    }
-
-    fn draw_with_texture(
-        &self,
-        device_context: &ID3D11DeviceContext,
-        texture: &[Option<ID3D11ShaderResourceView>],
-        sampler: &[Option<ID3D11SamplerState>],
-        instance_count: u32,
-    ) -> Result<()> {
-        set_pipeline_state(
-            device_context,
-            slice::from_ref(&self.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            &self.vertex,
-            &self.fragment,
-            &self.blend_state,
-        );
-        unsafe {
-            device_context.PSSetSamplers(0, Some(sampler));
-            device_context.VSSetShaderResources(0, Some(texture));
-            device_context.PSSetShaderResources(0, Some(texture));
-
-            self.draw_calls.set(self.draw_calls.get().wrapping_add(1));
-            device_context.DrawInstanced(4, instance_count, 0, 0);
-        }
-        Ok(())
-    }
-
     fn draw_range(
         &self,
         device_context: &ID3D11DeviceContext,
-        batch_params: &BatchConstants,
+        batch_params_buffer: &ID3D11Buffer,
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
-        anyhow::ensure!(
-            first_instance as usize + instance_count as usize <= self.buffer_size,
-            "DirectX instance range exceeds the {} buffer",
-            self.label
-        );
-        batch_params.bind(device_context, first_instance)?;
+        self.ensure_range(first_instance, instance_count)?;
+        update_batch_start(device_context, batch_params_buffer, first_instance)?;
         set_pipeline_state(
             device_context,
-            slice::from_ref(&self.view),
+            slice::from_ref(&self.instances.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
             &self.blend_state,
+            &self.depth_stencil_state,
         );
         unsafe {
-            self.draw_calls.set(self.draw_calls.get().wrapping_add(1));
             device_context.DrawInstanced(4, instance_count, 0, 0);
+            self.draw_calls.set(self.draw_calls.get().wrapping_add(1));
         }
         Ok(())
     }
 
-    fn draw_range_with_texture(
+    fn ensure_range(&self, first_instance: u32, instance_count: u32) -> Result<()> {
+        anyhow::ensure!(
+            first_instance as usize + instance_count as usize <= self.instances.capacity,
+            "DirectX instance range exceeds the {} buffer",
+            self.instances.label
+        );
+        Ok(())
+    }
+}
+
+/// Draws opaque rectangles ahead of everything else, writing depth so that
+/// later passes skip the pixels they cover.
+struct OpaqueQuadPipeline {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+    blend_state: ID3D11BlendState,
+    depth_stencil_state: ID3D11DepthStencilState,
+}
+
+impl OpaqueQuadPipeline {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let vertex = {
+            let raw_shader = RawShaderBytes::new(ShaderModule::OpaqueQuad, ShaderTarget::Vertex)?;
+            create_vertex_shader(device, raw_shader.as_bytes())?
+        };
+        let fragment = {
+            let raw_shader = RawShaderBytes::new(ShaderModule::OpaqueQuad, ShaderTarget::Fragment)?;
+            create_fragment_shader(device, raw_shader.as_bytes())?
+        };
+        Ok(OpaqueQuadPipeline {
+            vertex,
+            fragment,
+            blend_state: create_opaque_blend_state(device)?,
+            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ALL)?,
+        })
+    }
+
+    /// Draws every quad, last first. The vertex shader drops all but opaque
+    /// rectangles.
+    fn draw(
         &self,
         device_context: &ID3D11DeviceContext,
-        texture: &[Option<ID3D11ShaderResourceView>],
-        batch_params: &BatchConstants,
-        sampler: &[Option<ID3D11SamplerState>],
-        first_instance: u32,
-        instance_count: u32,
-        blend: Option<&ID3D11BlendState>,
+        quad_pipeline: &PipelineState<Quad>,
+        batch_params_buffer: &ID3D11Buffer,
+        quad_count: u32,
     ) -> Result<()> {
-        anyhow::ensure!(
-            first_instance as usize + instance_count as usize <= self.buffer_size,
-            "DirectX instance range exceeds the {} buffer",
-            self.label
-        );
-        batch_params.bind(device_context, first_instance)?;
+        if quad_count == 0 {
+            return Ok(());
+        }
+        quad_pipeline.ensure_range(0, quad_count)?;
+        // Drawing front to back lets the depth test skip pixels that a later
+        // quad already covers.
+        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
         set_pipeline_state(
             device_context,
-            slice::from_ref(&self.view),
+            slice::from_ref(&quad_pipeline.instances.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
-            blend.unwrap_or(&self.blend_state),
+            &self.blend_state,
+            &self.depth_stencil_state,
         );
-        unsafe {
-            device_context.PSSetSamplers(0, Some(sampler));
-            device_context.VSSetShaderResources(0, Some(texture));
-            device_context.PSSetShaderResources(0, Some(texture));
-            self.draw_calls.set(self.draw_calls.get().wrapping_add(1));
-            device_context.DrawInstanced(4, instance_count, 0, 0);
-        }
+        unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
+        quad_pipeline
+            .draw_calls
+            .set(quad_pipeline.draw_calls.get().wrapping_add(1));
         Ok(())
     }
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct PathRasterizationSprite {
-    xy_position: Point<ScaledPixels>,
-    st_position: Point<f32>,
-    color: Background,
-    bounds: Bounds<ScaledPixels>,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct PathSprite {
-    bounds: Bounds<ScaledPixels>,
 }
 
 impl Drop for DirectXRenderer {
@@ -2690,7 +1336,7 @@ fn create_swap_chain_for_composition(
             Quality: 0,
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: BUFFER_COUNT as u32,
+        BufferCount: flip_buffer_count(width, height) as u32,
         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -2719,7 +1365,7 @@ fn create_swap_chain(
             Quality: 0,
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: BUFFER_COUNT as u32,
+        BufferCount: flip_buffer_count(width, height) as u32,
         Scaling: DXGI_SCALING_NONE,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -2755,15 +1401,6 @@ fn create_resources(
     Ok((render_target, render_target_view, viewport))
 }
 
-fn path_target_trace(action: &str, width: u32, height: u32) {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if *ENABLED.get_or_init(|| std::env::var_os("ARGUS_GPUI_DIAGNOSTICS").is_some()) {
-        let bytes =
-            u64::from(width) * u64::from(height) * 4 * u64::from(1 + PATH_MULTISAMPLE_COUNT);
-        println!("{{\"event\":\"gpu-path-targets\",\"action\":\"{action}\",\"bytes\":{bytes}}}");
-    }
-}
-
 #[inline]
 fn create_render_target_and_its_view(
     swap_chain: &IDXGISwapChain1,
@@ -2776,11 +1413,11 @@ fn create_render_target_and_its_view(
 }
 
 #[inline]
-fn create_path_intermediate_texture(
+fn create_depth_stencil_texture_and_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
-) -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)> {
+) -> Result<(ID3D11Texture2D, Option<ID3D11DepthStencilView>)> {
     let texture = unsafe {
         let mut output = None;
         let desc = D3D11_TEXTURE2D_DESC {
@@ -2788,55 +1425,22 @@ fn create_path_intermediate_texture(
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: RENDER_TARGET_FORMAT,
+            Format: DXGI_FORMAT_D32_FLOAT,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
         device.CreateTexture2D(&desc, None, Some(&mut output))?;
         output.unwrap()
     };
-
-    let mut shader_resource_view = None;
-    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut shader_resource_view))? };
-
-    Ok((texture, Some(shader_resource_view.unwrap())))
-}
-
-#[inline]
-fn create_path_intermediate_msaa_texture_and_view(
-    device: &ID3D11Device,
-    width: u32,
-    height: u32,
-) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
-    let msaa_texture = unsafe {
-        let mut output = None;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: RENDER_TARGET_FORMAT,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: PATH_MULTISAMPLE_COUNT,
-                Quality: D3D11_STANDARD_MULTISAMPLE_PATTERN.0 as u32,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        device.CreateTexture2D(&desc, None, Some(&mut output))?;
-        output.unwrap()
-    };
-    let mut msaa_view = None;
-    unsafe { device.CreateRenderTargetView(&msaa_texture, None, Some(&mut msaa_view))? };
-    Ok((msaa_texture, Some(msaa_view.unwrap())))
+    let mut view = None;
+    unsafe { device.CreateDepthStencilView(&texture, None, Some(&mut view))? };
+    Ok((texture, view))
 }
 
 #[inline]
@@ -2875,14 +1479,57 @@ fn create_over_blend_state(device: &ID3D11Device, source: D3D11_BLEND) -> Result
     desc.RenderTarget[0].SrcBlend = source;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    // Argus: "over" coverage. The premultiplied swap chain is composited over
-    // the system backdrop; additive alpha made stacked translucent layers (and
-    // antialiased edges on them) opaque, hiding the backdrop they let through.
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;
         device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
+fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = false.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
+fn create_depth_stencil_state(
+    device: &ID3D11Device,
+    write_mask: D3D11_DEPTH_WRITE_MASK,
+) -> Result<ID3D11DepthStencilState> {
+    let stencil_op = D3D11_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D11_STENCIL_OP_KEEP,
+        StencilDepthFailOp: D3D11_STENCIL_OP_KEEP,
+        StencilPassOp: D3D11_STENCIL_OP_KEEP,
+        StencilFunc: D3D11_COMPARISON_ALWAYS,
+    };
+    let desc = D3D11_DEPTH_STENCIL_DESC {
+        DepthEnable: true.into(),
+        DepthWriteMask: write_mask,
+        DepthFunc: D3D11_COMPARISON_GREATER,
+        StencilEnable: false.into(),
+        StencilReadMask: D3D11_DEFAULT_STENCIL_READ_MASK as u8,
+        StencilWriteMask: D3D11_DEFAULT_STENCIL_WRITE_MASK as u8,
+        FrontFace: stencil_op,
+        BackFace: stencil_op,
+    };
+    unsafe {
+        let mut state = None;
+        device.CreateDepthStencilState(&desc, Some(&mut state))?;
         Ok(state.unwrap())
     }
 }
@@ -2901,47 +1548,6 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
     desc.RenderTarget[0].RenderTargetWriteMask =
         D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8 & !D3D11_COLOR_WRITE_ENABLE_ALPHA.0 as u8;
 
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
-}
-
-#[inline]
-fn create_blend_state_for_path_rasterization(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    // If the feature level is set to greater than D3D_FEATURE_LEVEL_9_3, the display
-    // device performs the blend in linear space, which is ideal.
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
-}
-
-#[inline]
-fn create_blend_state_for_path_sprite(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    // If the feature level is set to greater than D3D_FEATURE_LEVEL_9_3, the display
-    // device performs the blend in linear space, which is ideal.
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    // Argus: "over" coverage, as in `create_blend_state`.
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;
         device.CreateBlendState(&desc, Some(&mut state))?;
@@ -2989,13 +1595,18 @@ fn create_buffer(
     element_size: usize,
     buffer_size: usize,
 ) -> Result<ID3D11Buffer> {
+    let byte_width = element_size
+        .checked_mul(buffer_size)
+        .and_then(|size| u32::try_from(size).ok())
+        .context("structured buffer size overflows u32")?;
     let desc = D3D11_BUFFER_DESC {
-        ByteWidth: (element_size * buffer_size) as u32,
+        ByteWidth: byte_width,
         Usage: D3D11_USAGE_DYNAMIC,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
         MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
-        StructureByteStride: element_size as u32,
+        StructureByteStride: u32::try_from(element_size)
+            .context("structured buffer stride overflows u32")?,
     };
     let mut buffer = None;
     unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }?;
@@ -3051,6 +1662,7 @@ fn set_pipeline_state(
     vertex_shader: &ID3D11VertexShader,
     fragment_shader: &ID3D11PixelShader,
     blend_state: &ID3D11BlendState,
+    depth_stencil_state: &ID3D11DepthStencilState,
 ) {
     unsafe {
         device_context.VSSetShaderResources(1, Some(buffer_view));
@@ -3059,6 +1671,7 @@ fn set_pipeline_state(
         device_context.VSSetShader(vertex_shader, None);
         device_context.PSSetShader(fragment_shader, None);
         device_context.OMSetBlendState(blend_state, None, 0xFFFFFFFF);
+        device_context.OMSetDepthStencilState(depth_stencil_state, 0);
     }
 }
 
@@ -3071,15 +1684,13 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     Ok(())
 }
 
-const BUFFER_COUNT: usize = 3;
-
 pub(crate) mod shader_resources {
     use anyhow::Result;
 
     #[cfg(debug_assertions)]
     use windows::{
         Win32::Graphics::Direct3D::{
-            Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompileFromFile},
+            Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompileFromFile},
             ID3DBlob,
         },
         core::{HSTRING, PCSTR},
@@ -3088,16 +1699,15 @@ pub(crate) mod shader_resources {
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub(crate) enum ShaderModule {
         Quad,
+        OpaqueQuad,
         Shadow,
         Underline,
-        PathRasterization,
-        PathSprite,
+        PathTile,
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
         ChartFilter,
         ChartBackdrop,
-        EmojiRasterization,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -3121,7 +1731,7 @@ pub(crate) mod shader_resources {
             }
             #[cfg(debug_assertions)]
             {
-                let blob = build_shader_blob(module, target)?;
+                let blob = super::shader_cache::blob(module, target)?;
                 let inner = unsafe {
                     std::slice::from_raw_parts(
                         blob.GetBufferPointer() as *const u8,
@@ -3143,6 +1753,10 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => QUAD_VERTEX_BYTES,
                     ShaderTarget::Fragment => QUAD_FRAGMENT_BYTES,
                 },
+                ShaderModule::OpaqueQuad => match target {
+                    ShaderTarget::Vertex => OPAQUE_QUAD_VERTEX_BYTES,
+                    ShaderTarget::Fragment => OPAQUE_QUAD_FRAGMENT_BYTES,
+                },
                 ShaderModule::Shadow => match target {
                     ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
                     ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
@@ -3151,13 +1765,9 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => UNDERLINE_VERTEX_BYTES,
                     ShaderTarget::Fragment => UNDERLINE_FRAGMENT_BYTES,
                 },
-                ShaderModule::PathRasterization => match target {
-                    ShaderTarget::Vertex => PATH_RASTERIZATION_VERTEX_BYTES,
-                    ShaderTarget::Fragment => PATH_RASTERIZATION_FRAGMENT_BYTES,
-                },
-                ShaderModule::PathSprite => match target {
-                    ShaderTarget::Vertex => PATH_SPRITE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => PATH_SPRITE_FRAGMENT_BYTES,
+                ShaderModule::PathTile => match target {
+                    ShaderTarget::Vertex => PATH_TILE_VERTEX_BYTES,
+                    ShaderTarget::Fragment => PATH_TILE_FRAGMENT_BYTES,
                 },
                 ShaderModule::MonochromeSprite => match target {
                     ShaderTarget::Vertex => MONOCHROME_SPRITE_VERTEX_BYTES,
@@ -3179,10 +1789,6 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
                 },
-                ShaderModule::EmojiRasterization => match target {
-                    ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
-                    ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
-                },
             };
             Self { inner: bytes }
         }
@@ -3193,12 +1799,6 @@ pub(crate) mod shader_resources {
         unsafe {
             use windows::Win32::Graphics::{
                 Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
-            };
-
-            let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
-                "color_text_raster.hlsl"
-            } else {
-                "shaders.hlsl"
             };
 
             let entry = format!(
@@ -3217,7 +1817,7 @@ pub(crate) mod shader_resources {
             let mut compile_blob = None;
             let mut error_blob = None;
             let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(&format!("src/{}", shader_name))
+                .join("src/shaders.hlsl")
                 .canonicalize()?;
 
             let entry_point = PCSTR::from_raw(entry.as_ptr());
@@ -3234,7 +1834,7 @@ pub(crate) mod shader_resources {
                 include_handler,
                 entry_point,
                 target_cstr,
-                D3DCOMPILE_DEBUG | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION,
                 0,
                 &mut compile_blob,
                 Some(&mut error_blob),
@@ -3262,200 +1862,16 @@ pub(crate) mod shader_resources {
         pub fn as_str(self) -> &'static str {
             match self {
                 ShaderModule::Quad => "quad",
+                ShaderModule::OpaqueQuad => "opaque_quad",
                 ShaderModule::Shadow => "shadow",
                 ShaderModule::Underline => "underline",
-                ShaderModule::PathRasterization => "path_rasterization",
-                ShaderModule::PathSprite => "path_sprite",
+                ShaderModule::PathTile => "path_tile",
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::ChartFilter => "chart_filter",
                 ShaderModule::ChartBackdrop => "chart_backdrop",
-                ShaderModule::EmojiRasterization => "emoji_rasterization",
             }
         }
-    }
-}
-
-mod nvidia {
-    use std::{
-        ffi::CStr,
-        os::raw::{c_char, c_int, c_uint},
-    };
-
-    use anyhow::Result;
-    use windows::{Win32::System::LibraryLoader::GetProcAddress, core::s};
-
-    use crate::with_dll_library;
-
-    // https://github.com/NVIDIA/nvapi/blob/7cb76fce2f52de818b3da497af646af1ec16ce27/nvapi_lite_common.h#L180
-    const NVAPI_SHORT_STRING_MAX: usize = 64;
-
-    // https://github.com/NVIDIA/nvapi/blob/7cb76fce2f52de818b3da497af646af1ec16ce27/nvapi_lite_common.h#L235
-    #[allow(non_camel_case_types)]
-    type NvAPI_ShortString = [c_char; NVAPI_SHORT_STRING_MAX];
-
-    // https://github.com/NVIDIA/nvapi/blob/7cb76fce2f52de818b3da497af646af1ec16ce27/nvapi_lite_common.h#L447
-    #[allow(non_camel_case_types)]
-    type NvAPI_SYS_GetDriverAndBranchVersion_t = unsafe extern "C" fn(
-        driver_version: *mut c_uint,
-        build_branch_string: *mut NvAPI_ShortString,
-    ) -> c_int;
-
-    pub(super) fn get_driver_version() -> Result<String> {
-        #[cfg(target_pointer_width = "64")]
-        let nvidia_dll_name = s!("nvapi64.dll");
-        #[cfg(target_pointer_width = "32")]
-        let nvidia_dll_name = s!("nvapi.dll");
-
-        with_dll_library(nvidia_dll_name, |nvidia_dll| unsafe {
-            let nvapi_query_addr = GetProcAddress(nvidia_dll, s!("nvapi_QueryInterface"))
-                .ok_or_else(|| anyhow::anyhow!("Failed to get nvapi_QueryInterface address"))?;
-            let nvapi_query: extern "C" fn(u32) -> *mut () = std::mem::transmute(nvapi_query_addr);
-
-            // https://github.com/NVIDIA/nvapi/blob/7cb76fce2f52de818b3da497af646af1ec16ce27/nvapi_interface.h#L41
-            let nvapi_get_driver_version_ptr = nvapi_query(0x2926aaad);
-            if nvapi_get_driver_version_ptr.is_null() {
-                anyhow::bail!("Failed to get NVIDIA driver version function pointer");
-            }
-            let nvapi_get_driver_version: NvAPI_SYS_GetDriverAndBranchVersion_t =
-                std::mem::transmute(nvapi_get_driver_version_ptr);
-
-            let mut driver_version: c_uint = 0;
-            let mut build_branch_string: NvAPI_ShortString = [0; NVAPI_SHORT_STRING_MAX];
-            let result = nvapi_get_driver_version(
-                &mut driver_version as *mut c_uint,
-                &mut build_branch_string as *mut NvAPI_ShortString,
-            );
-
-            if result != 0 {
-                anyhow::bail!(
-                    "Failed to get NVIDIA driver version, error code: {}",
-                    result
-                );
-            }
-            let major = driver_version / 100;
-            let minor = driver_version % 100;
-            let branch_string = CStr::from_ptr(build_branch_string.as_ptr());
-            Ok(format!(
-                "{}.{} {}",
-                major,
-                minor,
-                branch_string.to_string_lossy()
-            ))
-        })
-    }
-}
-
-mod amd {
-    use std::os::raw::{c_char, c_int, c_void};
-
-    use anyhow::Result;
-    use windows::{Win32::System::LibraryLoader::GetProcAddress, core::s};
-
-    use crate::with_dll_library;
-
-    // https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/blob/5d8812d703d0335741b6f7ffc37838eeb8b967f7/ags_lib/inc/amd_ags.h#L145
-    const AGS_CURRENT_VERSION: i32 = (6 << 22) | (3 << 12);
-
-    // https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/blob/5d8812d703d0335741b6f7ffc37838eeb8b967f7/ags_lib/inc/amd_ags.h#L204
-    // This is an opaque type, using struct to represent it properly for FFI
-    #[repr(C)]
-    struct AGSContext {
-        _private: [u8; 0],
-    }
-
-    #[repr(C)]
-    pub struct AGSGPUInfo {
-        pub driver_version: *const c_char,
-        pub radeon_software_version: *const c_char,
-        pub num_devices: c_int,
-        pub devices: *mut c_void,
-    }
-
-    // https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/blob/5d8812d703d0335741b6f7ffc37838eeb8b967f7/ags_lib/inc/amd_ags.h#L429
-    #[allow(non_camel_case_types)]
-    type agsInitialize_t = unsafe extern "C" fn(
-        version: c_int,
-        config: *const c_void,
-        context: *mut *mut AGSContext,
-        gpu_info: *mut AGSGPUInfo,
-    ) -> c_int;
-
-    // https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/blob/5d8812d703d0335741b6f7ffc37838eeb8b967f7/ags_lib/inc/amd_ags.h#L436
-    #[allow(non_camel_case_types)]
-    type agsDeInitialize_t = unsafe extern "C" fn(context: *mut AGSContext) -> c_int;
-
-    pub(super) fn get_driver_version() -> Result<String> {
-        #[cfg(target_pointer_width = "64")]
-        let amd_dll_name = s!("amd_ags_x64.dll");
-        #[cfg(target_pointer_width = "32")]
-        let amd_dll_name = s!("amd_ags_x86.dll");
-
-        with_dll_library(amd_dll_name, |amd_dll| unsafe {
-            let ags_initialize_addr = GetProcAddress(amd_dll, s!("agsInitialize"))
-                .ok_or_else(|| anyhow::anyhow!("Failed to get agsInitialize address"))?;
-            let ags_deinitialize_addr = GetProcAddress(amd_dll, s!("agsDeInitialize"))
-                .ok_or_else(|| anyhow::anyhow!("Failed to get agsDeInitialize address"))?;
-
-            let ags_initialize: agsInitialize_t = std::mem::transmute(ags_initialize_addr);
-            let ags_deinitialize: agsDeInitialize_t = std::mem::transmute(ags_deinitialize_addr);
-
-            let mut context: *mut AGSContext = std::ptr::null_mut();
-            let mut gpu_info: AGSGPUInfo = AGSGPUInfo {
-                driver_version: std::ptr::null(),
-                radeon_software_version: std::ptr::null(),
-                num_devices: 0,
-                devices: std::ptr::null_mut(),
-            };
-
-            let result = ags_initialize(
-                AGS_CURRENT_VERSION,
-                std::ptr::null(),
-                &mut context,
-                &mut gpu_info,
-            );
-            if result != 0 {
-                anyhow::bail!("Failed to initialize AMD AGS, error code: {}", result);
-            }
-
-            // Vulkan actually returns this as the driver version
-            let software_version = if !gpu_info.radeon_software_version.is_null() {
-                std::ffi::CStr::from_ptr(gpu_info.radeon_software_version)
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                "Unknown Radeon Software Version".to_string()
-            };
-
-            let driver_version = if !gpu_info.driver_version.is_null() {
-                std::ffi::CStr::from_ptr(gpu_info.driver_version)
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                "Unknown Radeon Driver Version".to_string()
-            };
-
-            ags_deinitialize(context);
-            Ok(format!("{} ({})", software_version, driver_version))
-        })
-    }
-}
-
-mod dxgi {
-    use windows::{
-        Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice},
-        core::Interface,
-    };
-
-    pub(super) fn get_driver_version(adapter: &IDXGIAdapter1) -> anyhow::Result<String> {
-        let number = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID as _) }?;
-        Ok(format!(
-            "{}.{}.{}.{}",
-            number >> 48,
-            (number >> 32) & 0xFFFF,
-            (number >> 16) & 0xFFFF,
-            number & 0xFFFF
-        ))
     }
 }

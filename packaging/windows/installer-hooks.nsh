@@ -6,14 +6,9 @@
 ; Where installer-template.nsi finds installer-ui.nsh (this folder).
 !define ARGUS_DIR "${__FILEDIR__}"
 
-; Sets OUT to the text in the installer's language: Simplified Chinese (2052)
-; or English. Keep in step with the MUI_LANGUAGE lines of installer-template.nsi.
-!macro ARGUS_TEXT OUT ZH EN
-  ${If} $LANGUAGE == 2052
-    StrCpy ${OUT} "${ZH}"
-  ${Else}
-    StrCpy ${OUT} "${EN}"
-  ${EndIf}
+; Sets OUT to a catalog string in the installer's selected language.
+!macro ARGUS_TEXT OUT KEY
+  StrCpy ${OUT} "$(${KEY})"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -30,16 +25,28 @@
   ; to this version now, so an update needs no second administrator prompt.
   ; The new argus.exe brings an enabled task manager replacement along, which
   ; stays on; when anything fails, Argus offers the update when it starts.
-  ; Never blocks the install.
+  ; A service whose program file is gone comes back with this update. One
+  ; whose authorization record is gone is left as it is (exit 0x20000009):
+  ; nothing says which account to authorize, and this installer may run as
+  ; another one. Argus reads the service's state itself when it starts, says
+  ; that it is damaged and offers the repair. Never blocks the install.
   ClearErrors
   ReadRegStr $1 HKLM "SYSTEM\CurrentControlSet\Services\ArgusPrivileged" "ImagePath"
   ${IfNot} ${Errors}
-    !insertmacro ARGUS_TEXT $2 "正在更新 Argus 特权服务…" "Updating the Argus privileged service…"
+    !insertmacro ARGUS_TEXT $2 ArgusServiceUpdating
     DetailPrint "$2"
     ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --argus-service-refresh' $0
     ClearErrors
   ${EndIf}
 !endif
+
+  ; An update replaces argus.exe, and the refresh above argus.ico, under the
+  ; same names. Explorer caches icons by path and index, so the shortcuts on
+  ; the desktop and pinned to the taskbar, and the taskbar button, would keep
+  ; the previous version's icon until Explorer restarts. The new argus.exe
+  ; makes the shell drop that cache and the taskbar reread its pinned items:
+  ; SHCNE_ASSOCCHANGED from this 32-bit installer itself has no effect.
+  ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --argus-refresh-icons'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
@@ -60,14 +67,21 @@
     ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --argus-admin-remove' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
-      !insertmacro ARGUS_TEXT $2 "请先在 Argus 设置中关闭管理员运行，再卸载。" "Turn off administrator startup in Argus settings before uninstalling."
+      !insertmacro ARGUS_TEXT $2 ArgusDisableAdmin
       MessageBox MB_OK|MB_ICONSTOP "$2" /SD IDOK
       Abort
     ${EndIf}
 
-    !insertmacro ARGUS_TEXT $2 \
-      "检测到已安装的 Argus 特权服务。是否一并卸载？$\r$\n$\r$\n卸载服务需要管理员授权，并将先恢复 Windows 任务管理器。选择“否”将保留该服务，服务会继续随 Windows 启动。" \
-      "The Argus privileged service is installed. Uninstall it as well?$\r$\n$\r$\nUninstalling the service requires administrator permission and restores Windows Task Manager first. Choose No to keep the service; it will keep starting with Windows."
+    ; No service registered, though another program (a security product, say)
+    ; may have deleted the registration and left its files: those go without a
+    ; question. --argus-service-remove does only that then, and returns 0.
+    ClearErrors
+    ReadRegStr $1 HKLM "SYSTEM\CurrentControlSet\Services\ArgusPrivileged" "ImagePath"
+    ${If} ${Errors}
+      ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --argus-service-remove'
+    ${EndIf}
+
+    !insertmacro ARGUS_TEXT $2 ArgusRemoveService
     ClearErrors
     ReadRegStr $1 HKLM "SYSTEM\CurrentControlSet\Services\ArgusPrivileged" "ImagePath"
     ${IfNot} ${Errors}
@@ -76,33 +90,32 @@
       ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --argus-service-remove' $0
       ${If} ${Errors}
       ${OrIf} $0 != 0
-        !insertmacro ARGUS_TEXT $2 \
-          "特权服务未能卸载（可能已取消管理员授权）。是否继续卸载 Argus？" \
-          "The privileged service couldn't be uninstalled (administrator permission may have been declined). Continue uninstalling Argus?"
+        !insertmacro ARGUS_TEXT $2 ArgusServiceRemoveFailed
         MessageBox MB_YESNO|MB_ICONEXCLAMATION "$2" /SD IDYES IDYES +2
         Abort
       ${EndIf}
     ${EndIf}
 
     ClearErrors
-    ${If} ${FileExists} "$PROGRAMFILES64\Argus Privileged\argus-taskmgr-recover.exe"
-      ExecWait '"$PROGRAMFILES64\Argus Privileged\argus-taskmgr-recover.exe" --uninstall-check' $0
-    ${Else}
-      ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --argus-taskmgr-uninstall' $0
-    ${EndIf}
+    ; Use this installation's maintenance code even if the protected runtime
+    ; contains an older recovery helper or its permissions have been changed.
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --argus-taskmgr-uninstall' $0
     ${If} ${Errors}
-      !insertmacro ARGUS_TEXT $2 \
-        "无法运行任务管理器恢复检查。请先完成应急恢复，再卸载。" \
-        "Couldn't run the Task Manager recovery check. Complete the emergency recovery first, then uninstall."
+      !insertmacro ARGUS_TEXT $2 ArgusRecoveryFailed
       MessageBox MB_OK|MB_ICONSTOP "$2" /SD IDOK
       Abort
     ${ElseIf} $0 != 0
-      !insertmacro ARGUS_TEXT $2 \
-        "请先在 Argus 设置中恢复 Windows 任务管理器，再卸载。" \
-        "Restore Windows Task Manager in Argus settings first, then uninstall."
+      !insertmacro ARGUS_TEXT $2 ArgusRestoreTaskManager
       MessageBox MB_OK|MB_ICONSTOP "$2" /SD IDOK
       Abort
     ${EndIf}
+
+    ; Last, after the helpers above may have written failure reports: remove
+    ; them, the PawnIO setup lock and staging leftovers from Program Files\Argus
+    ; Privileged\setup (and Argus Sensor Setup, where 0.5 and earlier kept them),
+    ; then the empty folders. Never blocks the uninstall.
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --argus-sensor-setup-remove'
+    ClearErrors
   ${EndIf}
 !endif
 !macroend

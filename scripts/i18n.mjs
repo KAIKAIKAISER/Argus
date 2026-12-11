@@ -7,7 +7,8 @@
 // - every locale has the source's namespaces and keys, and no others;
 // - a translation keeps the source's {placeholders} and <tags>; a locale may
 //   split a message with {count} into plural forms ({"one": …, "other": …});
-// - translations other than Chinese contain no Chinese text;
+// - non-CJK translations contain no Han text except native language names;
+// - native.json and the desktop catalogs share no key;
 // - every key the Rust code looks up (tr!("…")) exists, with the same placeholders;
 // - user-facing text is not written into the code: Chinese outside comments,
 //   tests and tools/window-probe/fixtures is an error. Mark a deliberate exception with
@@ -16,6 +17,9 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { macroCalls } from "./lib/rust-calls.mjs";
+import { maySpellCount, sharedKeys, textErrors } from "./lib/locale-validation.mjs";
+import { installerLanguages } from "./lib/installer-locales.mjs";
+import { terminology, terminologyErrors } from "./lib/terminology.mjs";
 
 const root = join(import.meta.dirname, "..");
 const SOURCE = "zh-CN";
@@ -76,9 +80,26 @@ const catalogs = new Map(locales.map((l) => [l, load(l)]));
 const source = catalogs.get(SOURCE);
 if (!source) throw new Error(`locales/${SOURCE} is missing`);
 
+const registered = [...readFileSync(join(root, "crates/argus-view-logic/src/catalog.rs"), "utf8").matchAll(/register!\(\w+,\s*"([^"]+)"\)/g)].map(m => m[1]);
+const nativeLocales = [...readFileSync(join(root, "crates/argus-core/src/i18n.rs"), "utf8").matchAll(/#\[serde\(rename = "([^"]+)"\)\]/g)].map(m => m[1]);
+for (const [where, tags] of [["desktop catalogs", registered], ["native locales", nativeLocales], ["installer languages", Object.keys(installerLanguages)]]) {
+  if (tags.length !== locales.length || !same(new Set(locales), new Set(tags))) error(where, "registered languages differ from locales/");
+}
+const nsisLanguages = [...readFileSync(join(root, "packaging/windows/installer-template.nsi"), "utf8").matchAll(/^!insertmacro MUI_LANGUAGE "([^"]+)"/gm)].map(m => m[1].toUpperCase());
+if (nsisLanguages.length !== locales.length || !same(new Set(nsisLanguages), new Set(Object.values(installerLanguages)))) error("installer template", "MUI languages differ from installer catalogs");
+for (const [locale, namespaces] of catalogs) {
+  const months = namespaces.get("format")?.get("monthNames");
+  if (typeof months !== "string" || months.trim().split(/\s+/u).length !== 12) error(`locales/${locale}/format.json`, "monthNames must contain twelve entries");
+  for (const tag of locales) {
+    const key = `languageName.${tag.replace("-", "")}`;
+    if (namespaces.get("common")?.get(key) !== source.get("common")?.get(key)) error(`locales/${locale}/common.json`, `${key} must keep its native name`);
+  }
+}
+
 for (const [ns, keys] of source) {
   for (const [key, text] of keys) {
     if (typeof text !== "string") error(`locales/${SOURCE}/${ns}.json`, `${key}: the source has no plural forms`);
+    else for (const message of textErrors(text, text, { key: `${ns}.${key}` })) error(`locales/${SOURCE}/${ns}.json`, `${key}: ${message}`);
   }
 }
 
@@ -105,28 +126,58 @@ for (const [locale, namespaces] of catalogs) {
       if (typeof value !== "string") {
         if (!want.has("count")) error(file, `${key}: plural forms need {count} in the source text`);
         if (!("other" in value)) error(file, `${key}: plural forms need "other"`);
+        const categories = new Intl.PluralRules(locale).resolvedOptions().pluralCategories;
+        for (const category of categories) if (!(category in value)) error(file, `${key}: plural forms need "${category}" for ${locale}`);
+        for (const category of Object.keys(value)) if (!categories.includes(category)) error(file, `${key}: unused plural form "${category}" for ${locale}`);
       }
       for (const [form, text] of Object.entries(forms)) {
         const label = form === "text" ? key : `${key}.${form}`;
         const got = placeholders(text);
         // A plural form may spell its count out ("one process").
-        if (form !== "text" && form !== "other" && want.has("count")) got.add("count");
+        if (maySpellCount(locale, form) && want.has("count")) got.add("count");
         if (!same(got, want)) error(file, `${label}: placeholders ${list(got)}, ${SOURCE} has ${list(want)}`);
         if (tags(text) !== tags(original)) error(file, `${label}: tags differ from ${SOURCE}`);
-        if (!locale.startsWith("zh") && HAN.test(text)) error(file, `${label}: untranslated Chinese text`);
+        if (!/^(zh|ja)(-|$)/.test(locale) && !(ns === "common" && key.startsWith("languageName.")) && HAN.test(text)) error(file, `${label}: untranslated Chinese text`);
+        if (/QZX\d|XZQ|\[ZX\d+XZ\]/.test(text)) error(file, `${label}: translation marker left in text`);
+        for (const message of textErrors(original, text, { key: `${ns}.${key}` })) error(file, `${label}: ${message}`);
       }
     }
   }
 }
 
+// Policy references must follow catalog renames rather than silently losing coverage.
+for (const key of [...Object.keys(terminology.exactLabels), ...Object.keys(terminology.localizedPhrases)]) {
+  const dot = key.indexOf(".");
+  if (!source.get(key.slice(0, dot))?.has(key.slice(dot + 1))) error("resources/terminology.json", `unknown catalog key: ${key}`);
+}
+
+// Website marketing and demo-only copy use the English message as their key.
+const siteDir = join(root, "website/src/locales");
+const siteSources = new Set();
+for (const name of readdirSync(siteDir).filter(name => name.endsWith(".json"))) {
+  const file = `website/src/locales/${name}`;
+  const messages = JSON.parse(readFileSync(join(siteDir, name), "utf8"));
+  for (const [original, text] of Object.entries(messages)) {
+    if (!siteSources.has(original)) {
+      for (const message of terminologyErrors(original, original)) error(file, `English source ${original}: ${message}`);
+      siteSources.add(original);
+    }
+    for (const message of terminologyErrors(original, text)) error(file, `${original}: ${message}`);
+  }
+}
+
 // ---- Code ----------------------------------------------------------------------------
 
-const rustDirs = ["src-gpui/src", "crates/argus-core/src", "crates/argus-service/src", "crates/argus-app/src"];
+const rustDirs = ["src-gpui/src", "crates/argus-view-logic/src", "crates/argus-core/src", "crates/argus-service/src", "crates/argus-app/src"];
 const rustFiles = rustDirs.flatMap((d) => walk(join(root, d))).filter((f) => f.endsWith(".rs"));
+// The interface and its logic outside GPUI read the desktop catalogs.
+const desktop = (file) => rel(file).startsWith("src-gpui/") || rel(file).startsWith("crates/argus-view-logic/");
+const views = (file) => rel(file).startsWith("src-gpui/src/frontend") || rel(file).startsWith("crates/argus-view-logic/");
 
 // Rust lookups: tr!("key") and tr!("key", name = value, …).
 const native = source.get("native") ?? new Map();
-const application = new Map([...source].filter(([ns]) => ns !== "native").flatMap(([ns, keys]) => [...keys].map(([key, value]) => [`${ns}.${key}`, value])));
+const application = new Map([...source].filter(([ns]) => ns !== "native" && ns !== "installer").flatMap(([ns, keys]) => [...keys].map(([key, value]) => [`${ns}.${key}`, value])));
+for (const key of sharedKeys(native.keys(), application.keys())) error(`locales/${SOURCE}/native.json`, `${key} is also a desktop catalog key; the window would show this text instead`);
 for (const file of rustFiles) {
   const text = readFileSync(file, "utf8");
   // Each call on its own, with only its own arguments: one nested in another's
@@ -134,7 +185,7 @@ for (const file of rustFiles) {
   for (const { key, names, index } of macroCalls(text, "tr")) {
     const line = text.slice(0, index).split("\n").length;
     const where = `${rel(file)}:${line}`;
-    const template = native.get(key) ?? (rel(file).startsWith("src-gpui/") ? application.get(key) : undefined);
+    const template = native.get(key) ?? (desktop(file) ? application.get(key) : undefined);
     if (template === undefined) {
       error(where, `tr!("${key}") is not in locales/${SOURCE}/native.json`);
       continue;
@@ -145,9 +196,19 @@ for (const file of rustFiles) {
   }
 }
 
-// Native view adapters also look up labels without placeholders.
-for (const file of rustFiles.filter((file) => rel(file).startsWith("src-gpui/src/frontend"))) {
+// Native view adapters and shared view logic also look up labels without placeholders.
+for (const file of rustFiles.filter(desktop)) {
   const text = readFileSync(file, "utf8");
+  for (const match of text.matchAll(/\bi18n::text\(\s*"([\w.]+)"\s*\)/g)) {
+    const key = match[1];
+    if (!native.has(key) && !application.has(key)) error(rel(file), `unknown i18n::text key: ${key}`);
+    else if (placeholders(native.get(key) ?? application.get(key)).size) error(rel(file), `i18n::text needs formatted arguments: ${key}`);
+  }
+  if (!views(file)) continue;
+  for (const match of text.matchAll(/\b(?:counted|quantity)\(\s*"([\w.]+)"/g)) {
+    const template = application.get(match[1]) ?? native.get(match[1]);
+    if (template === undefined || !placeholders(template).has("count")) error(rel(file), `counted needs a catalog key with {count}: ${match[1]}`);
+  }
   for (const match of text.matchAll(/\blabel\(\s*"([\w.]+)"\s*\)/g)) {
     const key = match[1];
     if (!native.has(key) && !application.has(key)) error(rel(file), `unknown native view label: ${key}`);
@@ -198,6 +259,7 @@ if (process.argv.includes("--unused")) {
   // is extended at run time ("{prefix}.title").
   const extended = (key) => key.split(".").some((_, i, parts) => i >= 2 && literals.has(parts.slice(0, i).join(".")));
   for (const [ns, keys] of source) {
+    if (ns === "installer") continue; // Referenced by generated NSIS LangStrings.
     for (const key of keys.keys()) {
       const full = ns === "native" ? key : `${ns}.${key}`;
       if (literals.has(full) || dynamic.some((re) => re.test(full)) || extended(full)) continue;

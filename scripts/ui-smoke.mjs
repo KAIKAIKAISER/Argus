@@ -4,8 +4,9 @@ import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
-import { cleanupTestProfile, testDirectories } from "./lib/owned-test.mjs";
-import { compareChartPixels } from "./lib/capture-pixels.mjs";
+import { cleanupTestProfile, panics, testDirectories } from "./lib/owned-test.mjs";
+import { compareChartPixels, pixels } from "./lib/capture-pixels.mjs";
+import { outdatedSize, windowProbe } from "./lib/window-probe.mjs";
 const root = resolve(import.meta.dirname, "..");
 process.chdir(root);
 const label = process.argv[2] ?? `smoke-${Date.now()}`;
@@ -23,6 +24,10 @@ const chartGap = process.argv.includes("--chart-gap");
 const opaqueWindow = process.argv.includes("--opaque-window");
 const snapshots = process.argv.includes("--snapshots");
 const interactions = process.argv.includes("--interactions");
+const scrollCopy = process.argv.includes("--scroll-copy");
+assert(!(scrollCopy && (live || interactions)), "scroll-copy comparisons require a dedicated fixed replay");
+// Hardware acceleration off: the software rasterizer draws the window.
+const softwareRendering = process.argv.includes("--software-rendering");
 assert(!(interactions && (live || retained || chartScroll || chartGap || snapshots)), "interaction comparisons require a dedicated fixed replay");
 const previewFlag = process.argv.indexOf("--readme");
 const preview = previewFlag < 0 ? null : process.argv[previewFlag + 1];
@@ -32,6 +37,7 @@ assert(!(chartScroll && (live || retained || snapshots)), "chart scroll checks u
 assert(!(live && retained), "retained comparisons require a fixed fixture");
 assert(!(snapshots && (live || retained)), "snapshot comparisons require a fixed fixture");
 const output = resolve("target/native-validation", label);
+const logs = [];
 mkdirSync(output, { recursive: true });
 const metadata = JSON.parse(readFileSync("resources/app.json"));
 const identifier = `${metadata.identifier}.test.${label}`;
@@ -39,7 +45,13 @@ const [config] = testDirectories(identifier);
 mkdirSync(config, { recursive: true });
 writeFileSync(
   resolve(config, "settings.json"),
-  JSON.stringify({ language: preview ?? "zh-CN", theme: "dark", closeToTray: false, updateCheck: false }),
+  JSON.stringify({
+    language: preview ?? "zh-CN",
+    theme: "dark",
+    closeToTray: false,
+    updateCheck: false,
+    hardwareAcceleration: !softwareRendering,
+  }),
 );
 let fixture;
 if (preview) {
@@ -106,8 +118,21 @@ const retainedDevices = retained ? [
   ...(hardware.gpus ?? []).slice(1).map(g => `gpu:${g.info.id}`),
   ...(hardware.batteries ?? []).map(b => `bat:${b.info.id}`),
 ] : [];
+// Every performance overview of the fixture shows in full, without scrolling,
+// in a window of this logical size. The default window is smaller: it shows
+// all of them in full but the grid of logical processors.
+const COMPLETE_WINDOW = [1240, 800];
+const overviewStates = [
+  ["cpu", { device: "cpu", cpuMode: "overall" }],
+  ["logical", { cpuMode: "logical", coreFilter: "all" }],
+  ["memory", { device: "memory" }],
+  ...(hardware.disks ?? []).map((d, i) => [`disk-${i}`, { device: `disk:${d.info.index}` }]),
+  ...(hardware.gpus ?? []).map((g, i) => [`gpu-${i}`, { device: `gpu:${g.info.id}` }]),
+  ...(hardware.nics ?? []).map((n, i) => [`nic-${i}`, { device: `nic:${n.info.id}` }]),
+  ...(hardware.batteries ?? []).map((b, i) => [`battery-${i}`, { device: `bat:${b.info.id}` }]),
+];
 const probeFlag = process.argv.indexOf("--probe");
-const probe = resolve(probeFlag >= 0 ? process.argv[probeFlag + 1] : "target/release/argus-window-probe.exe");
+const probe = windowProbe(probeFlag >= 0 ? process.argv[probeFlag + 1] : undefined).path;
 const executable = resolve(output, "argus.exe");
 const executableFlag = process.argv.indexOf("--executable");
 copyFileSync(resolve(executableFlag >= 0 ? process.argv[executableFlag + 1] : process.argv.includes("--dev") ? "target/debug/argus.exe" : "target/release/argus.exe"), executable);
@@ -121,12 +146,22 @@ const child = spawn(
     "--identifier",
     identifier,
     "--stop-after",
-    String(180 + 12 * retainedDevices.length),
+    // The scroll-copy cases take 56 wheel steps, 112 stable images and 56
+    // comparisons: over three minutes on a slow machine, after which the
+    // instance would exit and the next capture find no window.
+    String(scrollCopy ? 600 : 180 + 12 * retainedDevices.length),
     ...(opaqueWindow ? ["--opaque-window"] : []),
     ...(live ? [] : ["--fixture", resolve(output, "fixture.json")]),
-    ...(preview ? ["--width", "1440", "--height", "900"] : []),
+    ...(preview ? ["--width", "1600", "--height", "1000"] : []),
   ],
-  { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...(retained || chartScroll || chartGap ? { ARGUS_GPUI_DIAGNOSTICS: "1" } : {}), ...(snapshots || chartGap ? { ARGUS_GPUI_FRAME_TRACE: "1" } : {}) } },
+  { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: {
+    ...process.env,
+    ...(retained || chartScroll || chartGap || scrollCopy ? { ARGUS_GPUI_DIAGNOSTICS: "1" } : {}),
+    // Measure exact copies on the swap chain. Combined chart composition
+    // and pane scrolling are compared with full paints by --interactions.
+    ...(scrollCopy ? { ARGUS_GPUI_DISABLE_CHART_LAYERS: "1" } : {}),
+    ...(snapshots || chartGap ? { ARGUS_GPUI_FRAME_TRACE: "1" } : {}),
+  } },
 );
 const events = [];
 let error = "",
@@ -153,11 +188,23 @@ createInterface({ input: child.stdout }).on("line", (line) => {
   }
 });
 const send = (control) => child.stdin.write(`app ${JSON.stringify(control)}\n`);
-const resizeLogical = (width, height) => {
-  // The probe accepts physical pixels; manifest window bounds are logical.
-  const scale = events.findLast((event) => event.event === "ui-conditions")?.dpiScale;
-  assert(Number.isFinite(scale) && scale > 0, "window scale missing before resize");
-  child.stdin.write(`size ${Math.ceil(width * scale)} ${Math.ceil(height * scale)}\n`);
+const waitForReply = async (start, predicate, deadline, missing) => {
+  let cursor = start;
+  for (;;) {
+    while (cursor < events.length) {
+      const event = events[cursor++];
+      if (predicate(event)) return event;
+    }
+    if (exited || performance.now() >= deadline) throw Error(missing);
+    await sleep(25);
+  }
+};
+// The probe's `size` takes logical pixels, like the manifest's window bounds,
+// and physical ones followed by `px`.
+const resize = (width, height, physical = false) => {
+  const outdated = outdatedSize(events.find((event) => event.event === "started"), probe);
+  assert(!outdated, outdated);
+  child.stdin.write(`size ${width} ${height}${physical ? " px" : ""}\n`);
 };
 const capture = async (name, keepPointer = false, inspect = true, references) => {
   if (inspect) {
@@ -192,12 +239,48 @@ const compareCompositedCaptures = (left, right, layoutLabel) => {
   assert.equal(scoped.changedPixels, native.changedPixels, "pixel count disagrees with native probe");
   return scoped;
 };
+
+// Sample the empty band above the scale rule, across the curve's fade.
+// A whole-frame tolerance of a few code values would accept flickering stripes here.
+function vitalBackground(picture, layoutLabel, chart) {
+  const state = events.findLast(e => e.event === "ui-chart-states" && e.label === layoutLabel);
+  const { dpiScale } = events.findLast(e => e.event === "ui-conditions" && e.label === layoutLabel);
+  const [left, top, width] = state.charts.find(c => c.chart === chart).clip;
+  const shot = pixels(resolve(output, `${picture}.png`));
+  // Window captures include a one-pixel border around client coordinates.
+  const y = 1 + Math.round((top + 4) * dpiScale);
+  const first = 1 + Math.ceil((left + width * 0.25) * dpiScale);
+  const last = 1 + Math.floor((left + width * 0.7) * dpiScale);
+  const rgb = x => shot.data.readUIntBE((y * shot.width + x) * shot.channels, 3);
+  const reference = rgb(last);
+  for (let x = first; x < last; x++) assert.equal(rgb(x), reference, `${picture}: stripe at (${x}, ${y})`);
+  return reference;
+}
 try {
   for (let i = 0; i < 600 && !shown && !exited; i++) await sleep(50);
   if (!shown) throw Error(`Window unavailable: ${error}`);
   await sleep(2500);
   if (preview) {
-    send({ page: "processes", view: "apps", navPosition: "top", details: true, sort: "name" });
+    // Render larger native glyphs rather than enlarging a captured bitmap.
+    // Keep the five resource categories visible beside the hardware pane.
+    // The layout is 125 % on a 100 % display. On another display scale the
+    // interface scale (a content zoom) makes up the difference, so the
+    // 1600 x 1000 pixels still hold 1280 x 800 logical ones.
+    send({ page: "processes", view: "apps", navPosition: "top", details: true, sort: "name",
+      preference: { uiScale: Math.round(125 * 96 / (shown.dpi ?? 96)), processColumns: {
+        selected: ["name", "pid", "cpu", "mem", "diskRead", "diskWrite", "net", "gpu"],
+        overrides: { name: 304 },
+      } } });
+    await capture("preview-sizing");
+    const header = readFileSync(resolve(output, "preview-sizing.png"));
+    // WGC includes the nonclient edge. Adjust the physical client dimensions
+    // so the complete PNG is exactly 1600 x 1000, with no resampling or crop.
+    const width = shown.width + 1600 - header.readUInt32BE(16);
+    const height = shown.height + 1000 - header.readUInt32BE(20);
+    const resizeStart = events.length;
+    resize(width, height, true);
+    for (let i = 0; i < 100 && !events.slice(resizeStart).some(e => e.event === "resized" && e.width === width && e.height === height); i++) await sleep(50);
+    assert(events.slice(resizeStart).some(e => e.event === "resized" && e.width === width && e.height === height), "README capture dimensions unavailable");
     const appearance = async command => {
       const start = events.length;
       child.stdin.write(`${command}\n`);
@@ -219,6 +302,8 @@ try {
       // Require the backdrop change to extend well beyond the caption.
       assert(delta.changedPixels > delta.width * delta.height / 4, `${theme}: active Mica backdrop missing`);
       await capture(theme, false, true, [inactive, active]);
+      const png = readFileSync(resolve(output, `${theme}.png`));
+      assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1600, 1000], "README preview must retain its native pixel size");
       const gradation = compareCaptures(active, theme);
       events.push({ event: "preview-gradation", theme, ...gradation });
       assert(gradation.maxChannelDelta <= 1, `${theme}: export changed the native SDR tone`);
@@ -226,6 +311,10 @@ try {
       assert(state?.sort === "name" && state.descending === false, "README preview must use ascending name order");
       const conditions = events.findLast(e => e.event === "ui-conditions" && e.label === theme);
       assert.equal(conditions?.processes, fixture.snapshot.processes.length, "README preview fixture missing");
+      send({ inspectColumns: theme });
+      for (let i = 0; i < 100 && !events.some(e => e.event === "ui-process-columns" && e.label === theme); i++) await sleep(50);
+      const columns = events.findLast(e => e.event === "ui-process-columns" && e.label === theme);
+      assert.equal(columns?.state.scroll.maxX, 0, "README preview columns must fit without horizontal scrolling");
     }
   } else if (live) {
     if (process.argv.includes("--exercise-updates")) {
@@ -248,10 +337,10 @@ try {
       await sleep(1000);
       await capture("hovered-performance",true);
       send({pointerOutside:true});
-      resizeLogical(metadata.window.minWidth, metadata.window.minHeight);
+      resize(metadata.window.minWidth, metadata.window.minHeight);
       await sleep(1800);
       await capture("live-narrow");
-      resizeLogical(metadata.window.width, metadata.window.height);
+      resize(metadata.window.width, metadata.window.height);
       await sleep(1800);
       await capture("live-resized");
     }
@@ -302,7 +391,7 @@ try {
     if (widthFlag >= 0 || heightFlag >= 0) {
       const width = Number(process.argv[widthFlag + 1]), height = Number(process.argv[heightFlag + 1]);
       assert(widthFlag >= 0 && heightFlag >= 0 && Number.isInteger(width) && width > 0 && Number.isInteger(height) && height > 0, "invalid chart test dimensions");
-      child.stdin.write(`size ${width} ${height}\n`);
+      resize(width, height, true);
       for (let i = 0; i < 100 && !events.some(e => e.event === "resized" && e.width === width && e.height === height); i++) await sleep(50);
       assert(events.some(e => e.event === "resized" && e.width === width && e.height === height), "chart test dimensions unavailable");
     }
@@ -406,7 +495,7 @@ try {
       send({ sample: { set: { "/system/threadCount": 10000 + index, "/system/handleCount": 20000 + index } } });
       await sleep(350);
       await capture(`${page}-partial`, false, false);
-      assert(events.slice(begin).some((event) => event.event === "frame-phases" && event.reused >= 3 && !event.rendered.includes("Region")), `${page}: unchanged page was not replayed`);
+      assert(events.slice(begin).some((event) => event.event === "frame-phases" && event.reused >= 3 && !event.rendered.some((name) => name.startsWith("Region"))), `${page}: unchanged page was not replayed`);
       send({ fullPaint: true });
       await sleep(250);
       await capture(`${page}-full`, false, false);
@@ -420,17 +509,18 @@ try {
     send({ sample: { set: { "/hardware/cpuSensors": { state: "unsupported" } } } });
     await sleep(350);
     await capture("sensor-partial", false, false);
-    assert(events.slice(begin).some((event) => event.event === "frame-phases" && event.rendered.includes("Region")), "sensor state did not invalidate settings");
+    assert(events.slice(begin).some((event) => event.event === "frame-phases" && event.rendered.some((name) => name.startsWith("Region"))), "sensor state did not invalidate settings");
     send({ fullPaint: true });
     await sleep(250);
     await capture("sensor-full", false, false);
     assert(compare("sensor-partial", "sensor-full").maxChannelDelta <= 1, "sensor dependency paint differs");
-    if (fixture.historySeries?.length) {
+    if (fixture.historyPoints?.ts?.length) {
       send({ page: "history", pointerOutside: true, uiMotion: "off" });
       await sleep(1200);
+      const inspectionStart = events.length;
       send({ inspectLayout: "history-plot" });
-      await sleep(250);
-      const layout = events.findLast(e => e.event === "ui-layout" && e.label === "history-plot");
+      const layout = await waitForReply(inspectionStart, e => e.event === "ui-layout" && e.label === "history-plot",
+        performance.now() + 5000, "missing history layout reply");
       assert.equal(layout?.page, "history");
       await capture("history-rest", false, false);
       send({ mouse: { x: layout.width * 0.65, y: layout.height * 0.4 } });
@@ -448,11 +538,18 @@ try {
     }
     // Follow a content crop that contains the heading and graph in both device layouts.
     send({ page: "performance", device: "cpu", cpuMode: "overall", navPosition: "top", uiMotion: "on", motion: "off", pointerOutside: true });
-    await sleep(650);
-    send({ inspectLayout: "entrance-crop" });
-    await sleep(250);
-    const layout = events.findLast(e => e.event === "ui-layout" && e.label === "entrance-crop");
-    assert(layout?.cpuPlot, "missing chart bounds for the entrance recording");
+    const layoutDeadline = performance.now() + 5000;
+    let layout;
+    do {
+      const start = events.length;
+      send({ inspectLayout: "entrance-crop" });
+      layout = await waitForReply(start, e => e.event === "ui-layout" && e.label === "entrance-crop",
+        layoutDeadline, "missing CPU layout reply for the entrance recording");
+      if (layout.page === "performance" && layout.device === "cpu" && layout.performance?.cpuMode === "overall"
+          && layout.cpuPlot?.[2] > 0 && layout.cpuPlot[3] > 0) break;
+      assert(performance.now() < layoutDeadline, "missing chart bounds for the entrance recording");
+      await sleep(25);
+    } while (true);
     const [x, y, width, height] = layout.cpuPlot;
     const heading = [x - 40, Math.max(0, y - 105), Math.min(490, width), 155];
     const entries = [
@@ -470,18 +567,16 @@ try {
       const start = events.length;
       const dir = `target/native-validation/${label}/${name}`;
       const crop = bounds.map(v => Math.round(v * layout.scaleFactor));
-      child.stdin.write(`record ${dir} 2000 ${crop.join(" ")}\n`);
-      const event = kind => events.slice(start).find(e => e.event === kind);
-      for (let i = 0; i < 100 && !event("recording"); i++) await sleep(25);
-      assert(event("recording"), `${name}: recorder did not start`);
-      await sleep(450);
-      send({ fullPaint: true });
-      await sleep(450);
+      child.stdin.write(`record --from-first-frame ${dir} 2000 ${crop.join(" ")}\n`);
+      const ready = await waitForReply(start, e => e.dir === dir && ["recording-ready", "recorded"].includes(e.event),
+        performance.now() + 10000, `${name}: the recorder did not confirm its first frame`);
+      assert.equal(ready.event, "recording-ready", `${name}: capture ended before a baseline frame: ${ready.error ?? ready.frames}`);
       child.stdin.write(`mark ${name}\n`);
       send(state);
-      for (let i = 0; i < 150 && !event("recorded"); i++) await sleep(100);
-      const result = event("recorded");
+      const result = await waitForReply(start, e => e.event === "recorded" && e.dir === dir,
+        performance.now() + 15000, `${name}: recording did not finish`);
       assert(result && !result.error && result.frames >= 4, `${name}: missing transition frames`);
+      assert.equal(result.times100ns[0], ready.qpc100ns, `${name}: recorded baseline does not match the first frame`);
       const mark = events.slice(start).find(e => e.event === "mark" && e.tag === name);
       assert(mark && result.times100ns[0] < mark.qpc100ns && result.times100ns.at(-1) > mark.qpc100ns + 100 * 10000, `${name}: recording missed the switch`);
       const scan = spawnSync(probe, ["frame-contrast", resolve(dir)], { windowsHide: true, encoding: "utf8", timeout: 30000 });
@@ -494,6 +589,108 @@ try {
       const minimumEndpoint = name === "engine-grid-entry" ? 6 : 50;
       assert(endpoints > minimumEndpoint && lowest >= endpoints * 0.75, `${name}: contrast fell from ${endpoints} to ${lowest}`);
     }
+    // The flat and layered draws must leave the panel and caption glyphs at
+    // their original brightness. Two code values cover separate BGRA8 blends.
+    send({ page: "about", theme: "dark", uiMotion: "off", pointerOutside: true });
+    send({ dialog: "shortcuts" });
+    for (const [name, motion] of [["fixed-dialog", "off"], ["layered-dialog", "on"]]) {
+      send({ uiMotion: motion });
+      const start = events.length;
+      send({ settle: name, within: 5000 });
+      const idle = await waitForReply(start, e => e.event === "ui-settled" && e.label === name,
+        performance.now() + 8000, `${name}: missing settle reply`);
+      assert(idle.settled, `${name}: dialog did not settle`);
+      await capture(name);
+      assert(events.findLast(e => e.event === "ui-layout" && e.label === name)?.dialog?.ready, `${name}: missing dialog`);
+    }
+    assert(compare("fixed-dialog", "layered-dialog").maxChannelDelta <= 2, "layered dialog brightness differs from the flat frame");
+  } else if (scrollCopy) {
+    // Frames of a wheel glide copy the list from the last frame and draw only
+    // what came into view or changed. Each comparison captures the frame the
+    // glide left on screen, then a complete paint of the same scene: they
+    // must be identical. The pointer rests on the list, so the hovered row
+    // changes while the rows pass under it. Graphics cards draw a glyph moved
+    // by whole pixels to the same pixels; the software rasterizer's edges can
+    // differ by two code values from one drawn where it now is.
+    const glyphRounding = softwareRendering ? 2 : 0;
+    // An idle UI can still have an older frame on screen. Wait for two
+    // identical captures before comparing this pose with the full paint.
+    const captureSettled = async (label) => {
+      const start = events.length;
+      send({ settle: label, within: 8000 });
+      const idle = await waitForReply(start, e => e.event === "ui-settled" && e.label === label,
+        performance.now() + 10000, `${label}: no settle reply`);
+      assert(idle.settled, `${label}: scene did not settle`);
+      const deadline = performance.now() + 6000;
+      let previous;
+      for (let captures = 1; performance.now() < deadline; captures++) {
+        await capture(label, true, false);
+        const picture = readFileSync(resolve(output, `${label}.png`));
+        if (previous?.equals(picture)) {
+          events.push({ event: "stable-capture", label, captures });
+          return;
+        }
+        previous = picture;
+        await sleep(300);
+      }
+      throw Error(`${label}: window image did not settle`);
+    };
+    let copied = 0;
+    // Group headers stick to the top, draw a gradient rule and name the
+    // group beside the scrollbar for a while after a scroll: wait it out.
+    const groups = { view: "apps", preference: { processSort: { key: "name", desc: false }, groupByUser: "off" } };
+    for (const [name, state, at, settle = 700] of [
+      ["dark", { theme: "dark" }, [300, 450]],
+      ["light", { theme: "light" }, [300, 450]],
+      ["details", { theme: "dark", details: true }, [300, 450]],
+      // Inside the list of the 1000 × 680 window at each scale.
+      ["scale-125", { theme: "dark", preference: { uiScale: 125 } }, [300, 330]],
+      ["scale-150", { theme: "light", preference: { uiScale: 150 } }, [300, 300]],
+      // Last: the grouping stays for the cases that follow.
+      ["groups", { theme: "dark", ...groups, preference: { ...groups.preference, uiScale: 100 } }, [300, 450], 2000],
+      ["groups-light", { theme: "light", ...groups }, [300, 450], 2000],
+    ]) {
+      let caseCopied = 0;
+      send({ page: "processes", uiMotion: "off", motion: "fluid", details: false, pointerOutside: true, ...state });
+      await sleep(1600);
+      // Curves hold still: only the list changes between the two captures.
+      send({ chartTime: fixture.snapshot.timestamp + 700 });
+      await sleep(500);
+      send({ mouse: { type: "move", x: at[0], y: at[1] }, passive: true });
+      await sleep(300);
+      for (const [step, wheel] of [
+        ["down", { lines: -3 }],
+        ["down-again", { lines: -3 }],
+        ["down-far", { lines: -9 }],
+        ["up", { lines: 3 }],
+        ["up-far", { lines: 6 }],
+        ["sideways", { lines: -3, shift: true }],
+        ["sideways-back", { lines: 3, shift: true }],
+        ["down-late", { lines: -3 }],
+      ]) {
+        const start = events.length;
+        send({ wheel: { x: at[0], y: at[1], ...wheel }, passive: true });
+        // A glide lasts at most 200 ms.
+        await sleep(settle);
+        const before = `${name}-${step}-copied`, after = `${name}-${step}-full`;
+        await captureSettled(before);
+        const frames = events.slice(start).filter((event) => event.event === "gpu-scroll-copy").length;
+        copied += frames;
+        caseCopied += frames;
+        send({ fullPaint: true });
+        await sleep(300);
+        await captureSettled(after);
+        const difference = compareCaptures(before, after);
+        events.push({ event: "pixel-comparison", label: before, copiedFrames: frames, ...difference });
+        assert(difference.maxChannelDelta <= glyphRounding,
+          `${before}: a copied scroll frame differs from a complete paint: ${JSON.stringify(difference)}`);
+      }
+      // The list scrolled: some frames were copied (the sideways steps move
+      // each row on its own and are drawn the usual way).
+      if (!process.env.ARGUS_GPUI_DISABLE_SCROLL_COPY) assert(caseCopied > 0, `${name}: no scroll frame was copied`);
+    }
+    if (process.env.ARGUS_GPUI_DISABLE_SCROLL_COPY) assert.equal(copied, 0, "scroll copy ran while disabled");
+    else assert(copied > 0, "no scroll frame was copied");
   } else if (interactions) {
     for (const theme of ["dark", "light"]) {
       send({ page: "processes", theme, details: true, uiMotion: "off", motion: "fluid", pointerOutside: true });
@@ -507,8 +704,21 @@ try {
         ["picked", { selectRow: 1, pointerOutside: true }],
         ["details", { hoverChart: "details-cpu" }],
         ["details-outside", { mouse: { type: "move", x: 1000, y: 510 } }],
+        ["picked-pane-down", { wheel: { x: 800, y: 470, lines: -5 }, passive: true }],
+        ["picked-pane-up", { wheel: { x: 800, y: 470, lines: 5 }, passive: true }],
         ["cleared", { selectRow: 1, pointerOutside: true }],
         ["outside", { pointerOutside: true }],
+        // Input alone, as from the system: a row takes its hover fill in the
+        // scene on screen, without its view drawing again.
+        ["row-a-in-place", { mouse: { type: "move", x: 150, y: 300 }, passive: true }],
+        ["row-b-in-place", { mouse: { type: "move", x: 150, y: 360 }, passive: true }],
+        ["outside-in-place", { mouse: { type: "move", x: 2, y: 2 }, passive: true }],
+        // The details pane scrolls another row under the resting pointer,
+        // which then goes straight to a third: the second gives its fill up.
+        ["pane-row-in-place", { mouse: { type: "move", x: 800, y: 470 }, passive: true }],
+        ["pane-scrolled-in-place", { wheel: { x: 800, y: 470, lines: -2 }, passive: true }],
+        ["pane-next-row-in-place", { mouse: { type: "move", x: 800, y: 560 }, passive: true }],
+        ["pane-left-in-place", { mouse: { type: "move", x: 2, y: 2 }, passive: true }],
       ]) {
         send(state);
         await sleep(700);
@@ -544,8 +754,10 @@ try {
     const hoverCases = ["dark", "light"].flatMap(theme => [
       [`vital-tooltip-${theme}`, { page: "processes", theme, details: true }, { hoverChart: "vital-cpu" }],
       [`column-tooltip-${theme}`, { page: "processes", theme }, { hoverHeader: "name" }],
+      [`cpu-tooltip-${theme}`, { page: "performance", device: "cpu", cpuMode: "overall", theme }, { hoverChart: "cpu-overall-plot" }],
     ]);
     for (const [name, state, hover] of hoverRetained ? hoverCases : cases) {
+      const start = events.length;
       send({ ...state, uiMotion: "off", pointerOutside: true });
       await sleep(1500);
       send({ pointerOutside: true });
@@ -555,7 +767,11 @@ try {
         await sleep(1400);
       }
       const settled = events.length;
+      let background;
       for (const [index, offset] of [50, 200, 700].entries()) {
+        if (hover?.hoverChart === "cpu-overall-plot" && index > 0) {
+          send({ ...hover, hoverAt: [index === 1 ? 0.6 : 0.4, 0.5], passive: true });
+        }
         // Give the asynchronous backdrop scan its own presentation before measuring.
         send({ chartTime: fixture.snapshot.timestamp + offset - 2 });
         expectedSteps += 3;
@@ -574,14 +790,32 @@ try {
         send({ fullPaint: true });
         await sleep(250);
         await capture(after, false, false);
-        for (const picture of [animated, before]) {
-        const scoped = compareCompositedCaptures(picture, after, `${before}-reuse`);
-        events.push({ event: "pixel-comparison", label: picture, ...scoped });
-        // An unchanged parent can keep the composited charts. Their floating
-        // blend allows two code values; static ink outside their clips allows one.
-        assert(scoped.maxChannelDelta <= 2 && scoped.maxOutsideCharts <= 1,
-          `${picture}: retained rendering differs from a full paint: ${JSON.stringify(scoped)}`);
+        if (hover?.hoverChart === "vital-cpu") {
+          for (const picture of [animated, before, after]) {
+            const color = vitalBackground(picture, `${before}-reuse`, hover.hoverChart);
+            background ??= color;
+            assert.equal(color, background, `${picture}: the hovered card's background flickered`);
+          }
         }
+        for (const picture of [animated, before]) {
+          const scoped = compareCompositedCaptures(picture, after, `${before}-reuse`);
+          events.push({ event: "pixel-comparison", label: picture, ...scoped });
+          // The compositor interpolates 8-bit scroll phases. WARP can also
+          // differ by two code values at antialiased edges in the foreground.
+          const inkRounding = softwareRendering ? 2 : 1;
+          assert(scoped.maxChannelDelta <= 2 && scoped.maxOutsideCharts <= inkRounding,
+            `${picture}: retained rendering differs from a full paint: ${JSON.stringify(scoped)}`);
+        }
+      }
+      // The main plot paints its readout dot at the curve's current height.
+      // Its GPU layers are checked below; other plots can also skip GPUI paint.
+      if (hover?.hoverChart !== "cpu-overall-plot") {
+        const steps = events.slice(settled).filter(e => e.event === "ui-chart-step");
+        assert(steps.filter((_, index) => index % 3 === 2).every(e => e.retained),
+          `${name}: a captured frame did not exercise retained presentation`);
+      } else if (process.argv.includes("--require-readout-cache")) {
+        assert(events.slice(start).some(e => e.event === "gpu-chart-overlay-patch" && e.readoutDots > 0),
+          `${name}: the moving readout did not use a compositor visual`);
       }
       if (process.argv.includes("--require-chart-layers")) {
         const layers = events.slice(settled).filter((event) => event.event === "gpu-chart-layers" && event.images > 0);
@@ -605,10 +839,6 @@ try {
     }
     const steps = events.filter((event) => event.event === "ui-chart-step");
     assert.equal(steps.length, expectedSteps);
-    // The first two requests prepare the backdrop. The third is captured and
-    // must use retained presentation.
-    const measuredSteps = steps.filter((_, index) => index % 3 === 2);
-    assert(measuredSteps.every((event) => event.retained), "a captured frame did not exercise retained presentation");
     const chartLayers = events.some((event) => event.event === "gpu-chart-layers" && event.images > 0);
     if (process.env.ARGUS_GPUI_DISABLE_CHART_LAYERS) assert(!chartLayers, "disabled chart visuals were presented");
     if (!process.env.ARGUS_GPUI_DISABLE_PREFIX_COMPOSITION)
@@ -676,15 +906,23 @@ try {
       await capture(name);
     }
     send({ page: "processes", language: "zh-CN", theme: "light", navPosition: "top" });
-    resizeLogical(metadata.window.minWidth, metadata.window.minHeight);
+    resize(metadata.window.minWidth, metadata.window.minHeight);
     await sleep(800);
     await capture("narrow");
     send({ page: "performance", device: "cpu", cpuMode: "overall" });
     await sleep(800);
     await capture("narrow-performance");
-    resizeLogical(1600, 1000);
+    resize(1600, 1000);
     await sleep(800);
     await capture("large-performance");
+    resize(...COMPLETE_WINDOW);
+    await sleep(800);
+    for (const [name, state] of overviewStates) {
+      send(state);
+      await sleep(700);
+      send({ pointerOutside: true, inspectLayout: `complete-${name}` });
+    }
+    await sleep(350);
   }
 } finally {
   if (!exited) {
@@ -695,22 +933,34 @@ try {
     resolve(output, "events.json"),
     JSON.stringify({ identifier, events, stderr: error, exitCode }, null, 2),
   );
-  if (exited) cleanupTestProfile(identifier);
+  if (exited) logs.push(...cleanupTestProfile(identifier, { logs: resolve(output, "logs") }));
 }
 if (exitCode !== 0 || error || events.some((e) => e.event === "focusViolation"))
-  throw Error(`Native validation failed: ${error}`);
+  throw Error(`Native validation failed: ${[error, ...panics(logs)].join("\n")}`);
 for (const event of events.filter((e) => e.event === "ui-caption" && !e.label.endsWith("-dialog"))) {
   assert(event.dragPoints > 0, `${event.label}: empty title bar lost its native drag region`);
-  assert(event.actionsAreClient, `${event.label}: toolbar controls were classified as draggable caption`);
+  assert(event.actionsAreClient, `${event.label}: search box or page bar controls were classified as draggable caption`);
+  assert(event.stretchDrags, `${event.label}: the page bar's empty stretch does not drag the window`);
   assert(event.minimize && event.maximize && event.close, `${event.label}: native caption controls were lost`);
+  assert(event.keepOnTopIsClient, `${event.label}: the keep-on-top button was classified as a caption area`);
+  assert(event.underCaptionsDrags, `${event.label}: the title row under the caption buttons does not drag the window`);
 }
-if (!live && !retained && !snapshots && !chartScroll && !chartGap && !preview && !interactions) {
+if (!live && !retained && !snapshots && !chartScroll && !chartGap && !preview && !interactions && !scrollCopy) {
   for (const [label, sort, descending] of [["sorted-name", "name", false], ["sorted-name-reversed", "name", true], ["sorted-cpu", "cpu", true]]) {
     const state = events.find((event) => event.event === "ui-render-counts" && event.label === label);
     assert(state && state.sort === sort && state.descending === descending, `${label}: clicking the full header did not sort`);
   }
-  const overviews = events.filter((event) => event.event === "ui-layout" && /^(performance|logical-.*|memory|disk-\d+|gpu-\d+|nic-\d+|battery-\d+)$/.test(event.label));
-  for (const view of overviews) assert(view.performanceScrollY <= 1, `${view.label}: default-size performance overview scrolls by ${view.performanceScrollY}px`);
+  const defaults = events.filter((event) => event.event === "ui-layout" && /^(performance|memory|disk-\d+|gpu-\d+|nic-\d+|battery-\d+)$/.test(event.label));
+  assert(defaults.length >= 3, "default-size overview layouts missing");
+  for (const view of defaults) assert(view.performanceScrollY <= 1, `${view.label}: overview scrolls by ${view.performanceScrollY}px in the default window`);
+  const [completeWidth, completeHeight] = COMPLETE_WINDOW;
+  for (const [name] of overviewStates) {
+    const view = events.find((event) => event.event === "ui-layout" && event.label === `complete-${name}`);
+    assert(view, `${name}: overview layout missing`);
+    // A screen smaller than the window would clamp it and void the check.
+    assert(Math.abs(view.width - completeWidth) <= 1 && Math.abs(view.height - completeHeight) <= 1, `${name}: window is ${view.width} × ${view.height}, not ${completeWidth} × ${completeHeight}`);
+    assert(view.performanceScrollY <= 1, `${name}: overview scrolls by ${view.performanceScrollY}px in a ${completeWidth} × ${completeHeight} window`);
+  }
   const narrow = events.find((event) => event.event === "ui-layout" && event.label === "narrow-performance");
   assert(narrow?.performanceScrollY > 0, "minimum-size overview must scroll instead of overlapping its content");
 }
